@@ -599,11 +599,14 @@ func (r *MessageRepository) GetThreadReplies(ctx context.Context, parentID int64
 	return r.queryMessages(ctx, query, parentID, limit, offset)
 }
 
-// Search finds non-deleted messages in a channel whose content matches query via
-// a case-insensitive ILIKE substring match (no full-text index), newest first.
+// Search finds non-deleted messages in a channel matching query, newest first,
+// using the GIN-indexed search_vector column (migration 021) rather than a
+// sequential ILIKE scan. Matching is by lexeme, so a fragment no longer matches
+// inside a word -- the same semantics room search has always had.
 func (r *MessageRepository) Search(ctx context.Context, channelID uuid.UUID, query string, limit int) ([]*DMMessage, error) {
 	sqlQuery := fmt.Sprintf(`SELECT %s FROM dm_messages m
-		WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.content ILIKE '%%' || $2 || '%%'
+		WHERE m.channel_id = $1 AND m.deleted_at IS NULL
+		  AND m.search_vector @@ plainto_tsquery('simple', $2)
 		ORDER BY m.id DESC LIMIT $3`, dmMessageSelectColumns)
 	return r.queryMessages(ctx, sqlQuery, channelID, query, limit)
 }
