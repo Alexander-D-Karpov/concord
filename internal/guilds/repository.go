@@ -9,6 +9,7 @@ import (
 
 	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
+	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -45,16 +46,22 @@ type Guild struct {
 	DeletedAt        *time.Time
 }
 
-// Member is a user's membership in a guild. Role mirrors the guild_members
-// .legacy_role column ("member"/"moderator"/"admin") and is the only
-// authorization signal in this phase. Nickname and AvatarURL are per-guild
-// overrides and are nil when unset; Status is joined in from the users table, so
-// it is live presence rather than stored membership state. TimeoutUntil is nil
-// unless the member is currently timed out.
+// Member is a user's membership in a guild.
+//
+// RoleIDs are the roles the member has been granted, read from role_members. It
+// does NOT include the guild's @everyone role: @everyone is implied by membership
+// and is never stored as a role_members row, which is also what the permission
+// resolver expects (permissions.Snapshot.Everyone carries it separately). The
+// slice is descriptive only — this package resolves no permissions from it, it
+// just reports what the member holds.
+//
+// Nickname and AvatarURL are per-guild overrides and are nil when unset; Status is
+// joined in from the users table, so it is live presence rather than stored
+// membership state. TimeoutUntil is nil unless the member is currently timed out.
 type Member struct {
 	GuildID      uuid.UUID
 	UserID       uuid.UUID
-	Role         string
+	RoleIDs      []uuid.UUID
 	Nickname     *string
 	AvatarURL    *string
 	Status       string
@@ -134,13 +141,21 @@ func guildCacheKey(id uuid.UUID) string {
 	return fmt.Sprintf("guild:%s", id)
 }
 
-// Create inserts a guild together with its owner's "admin" membership, in one
-// transaction.
+// Create inserts a guild together with its owner's membership and the guild's
+// @everyone role, in one transaction.
 //
-// The two writes are deliberately inseparable: guilds.owner_id is NOT NULL and
+// The three writes are deliberately inseparable. guilds.owner_id is NOT NULL and
 // every authorization path (and LeaveGuild's refusal to let an owner leave)
-// assumes the owner is a live member. A guild that briefly existed without its
-// owner's membership row would be a guild nobody could administer.
+// assumes the owner is a live member, so a guild that briefly existed without its
+// owner's membership row would be a guild nobody could administer. The @everyone
+// role is load-bearing for the same reason from the other direction: nothing in
+// the schema creates one, and the permission resolver reads a guild without an
+// @everyone role as granting every member exactly zero bits — a guild that would
+// look normal and in which nobody could do anything.
+//
+// The owner's membership carries no role grant. Ownership is guilds.owner_id and
+// the resolver expands it to every permission on its own; writing an owner role
+// as well would create a second, drifting source for the same fact.
 //
 // It assigns a UUID when none is set, fills CreatedAt from the DB, and sets
 // MemberCount to the 1 that the member-count trigger just recorded.
@@ -172,9 +187,16 @@ func (r *Repository) Create(ctx context.Context, g *Guild) error {
 	}
 
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO guild_members (guild_id, user_id, legacy_role) VALUES ($1, $2, 'admin')`,
+		`INSERT INTO guild_members (guild_id, user_id) VALUES ($1, $2)`,
 		g.ID, g.OwnerID,
 	); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO guild_roles (guild_id, name, position, permissions, is_default, managed)
+		VALUES ($1, '@everyone', 0, $2, true, true)
+	`, g.ID, int64(permissions.DefaultEveryone)); err != nil {
 		return err
 	}
 
@@ -417,14 +439,17 @@ func (r *Repository) SetVanity(ctx context.Context, guildID uuid.UUID, vanity *s
 	return nil
 }
 
-// TransferOwnership makes newOwner the guild's owner and promotes them to "admin"
-// in one transaction.
+// TransferOwnership makes newOwner the guild's owner, in one transaction with the
+// membership check that newOwner is actually in the guild.
 //
-// The promotion is not optional and not the caller's job: an owner whose
-// legacy_role is below admin would fail every admin-only check that does not also
-// special-case the owner, so the two writes must land together. newOwner must
-// already be a member — the UPDATE on guild_members affects zero rows otherwise,
-// which is reported as NotFound.
+// No role is granted to the new owner and none is taken from the old one.
+// Ownership is guilds.owner_id alone: the permission resolver hands the owner
+// every bit and ranks them above every role position, so a promotion would only
+// add a second place for the same authority to be recorded — and, on the way out,
+// a role the previous owner would silently keep.
+//
+// newOwner must already be a member; the membership check selects zero rows
+// otherwise, which is reported as NotFound.
 func (r *Repository) TransferOwnership(ctx context.Context, guildID, newOwner uuid.UUID) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -432,14 +457,17 @@ func (r *Repository) TransferOwnership(ctx context.Context, guildID, newOwner uu
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	promoted, err := tx.Exec(ctx,
-		`UPDATE guild_members SET legacy_role = 'admin' WHERE guild_id = $1 AND user_id = $2`,
-		guildID, newOwner)
+	// FOR UPDATE so the membership cannot be deleted between this check and the
+	// commit, which would leave owner_id naming a non-member.
+	var memberID uuid.UUID
+	err = tx.QueryRow(ctx,
+		`SELECT user_id FROM guild_members WHERE guild_id = $1 AND user_id = $2 FOR UPDATE`,
+		guildID, newOwner).Scan(&memberID)
+	if stderrors.Is(err, pgx.ErrNoRows) {
+		return errors.NotFound("member not found")
+	}
 	if err != nil {
 		return err
-	}
-	if promoted.RowsAffected() == 0 {
-		return errors.NotFound("member not found")
 	}
 
 	transferred, err := tx.Exec(ctx,
@@ -463,15 +491,19 @@ func (r *Repository) TransferOwnership(ctx context.Context, guildID, newOwner uu
 	return nil
 }
 
-// AddMember adds a user to a guild with the given role, upserting the role if the
-// membership already exists. It evicts the guild cache because the member-count
-// trigger has just changed the cached row.
-func (r *Repository) AddMember(ctx context.Context, guildID, userID uuid.UUID, role string) error {
+// AddMember adds a user to a guild, doing nothing if they are already in it. It
+// evicts the guild cache because the member-count trigger has just changed the
+// cached row.
+//
+// A new member holds no roles: @everyone is implied by membership and is what
+// gives them their baseline permissions. Any further grant is the roles service's
+// business, not the join path's.
+func (r *Repository) AddMember(ctx context.Context, guildID, userID uuid.UUID) error {
 	_, err := r.pool.Exec(ctx, `
-		INSERT INTO guild_members (guild_id, user_id, legacy_role)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (guild_id, user_id) DO UPDATE SET legacy_role = EXCLUDED.legacy_role
-	`, guildID, userID, role)
+		INSERT INTO guild_members (guild_id, user_id)
+		VALUES ($1, $2)
+		ON CONFLICT (guild_id, user_id) DO NOTHING
+	`, guildID, userID)
 	if err != nil {
 		return err
 	}
@@ -493,7 +525,7 @@ func (r *Repository) AddMember(ctx context.Context, guildID, userID uuid.UUID, r
 // The check counts guild_members rather than trusting guilds.member_count: the
 // denormalized column is trigger-maintained and must never become an enforcement
 // input.
-func (r *Repository) AddMemberIfBelowCap(ctx context.Context, guildID, userID uuid.UUID, role string, cap int) (bool, error) {
+func (r *Repository) AddMemberIfBelowCap(ctx context.Context, guildID, userID uuid.UUID, cap int) (bool, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -529,8 +561,8 @@ func (r *Repository) AddMemberIfBelowCap(ctx context.Context, guildID, userID uu
 	}
 
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO guild_members (guild_id, user_id, legacy_role) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-		guildID, userID, role,
+		`INSERT INTO guild_members (guild_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+		guildID, userID,
 	); err != nil {
 		return false, err
 	}
@@ -566,9 +598,17 @@ func (r *Repository) RemoveMember(ctx context.Context, guildID, userID uuid.UUID
 }
 
 // memberColumns is the shared SELECT list for a membership joined with the user's
-// live presence.
+// live presence and the ids of the roles they hold.
+//
+// The roles arrive as a correlated ARRAY subquery rather than a join, because a
+// join would multiply the membership row once per role and force every caller to
+// de-duplicate — including ListMembers, whose keyset pagination counts rows. The
+// subquery is served by role_members_lookup (guild_id, user_id).
 const memberColumns = `
-	gm.guild_id, gm.user_id, gm.legacy_role, gm.nickname, gm.avatar_url,
+	gm.guild_id, gm.user_id,
+	ARRAY(SELECT rm.role_id FROM role_members rm
+	      WHERE rm.guild_id = gm.guild_id AND rm.user_id = gm.user_id),
+	gm.nickname, gm.avatar_url,
 	COALESCE(u.status, 'offline'), gm.joined_at, gm.timeout_until
 `
 
@@ -576,7 +616,7 @@ const memberColumns = `
 func scanMember(row rowScanner) (*Member, error) {
 	m := &Member{}
 	err := row.Scan(
-		&m.GuildID, &m.UserID, &m.Role, &m.Nickname, &m.AvatarURL,
+		&m.GuildID, &m.UserID, &m.RoleIDs, &m.Nickname, &m.AvatarURL,
 		&m.Status, &m.JoinedAt, &m.TimeoutUntil,
 	)
 	if err != nil {
@@ -678,19 +718,6 @@ func (r *Repository) listMemberIDs(ctx context.Context, guildID uuid.UUID) ([]uu
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
-}
-
-// SetMemberRole updates a member's legacy_role, reporting false when the user is
-// not a member of the guild. Valid roles are enforced by the membership_role enum
-// and by the caller.
-func (r *Repository) SetMemberRole(ctx context.Context, guildID, userID uuid.UUID, role string) (bool, error) {
-	tag, err := r.pool.Exec(ctx,
-		`UPDATE guild_members SET legacy_role = $3 WHERE guild_id = $1 AND user_id = $2`,
-		guildID, userID, role)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() > 0, nil
 }
 
 // SetMemberNickname sets or clears (nil) a member's per-guild nickname, returning

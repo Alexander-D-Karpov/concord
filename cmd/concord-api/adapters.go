@@ -5,8 +5,9 @@ import (
 
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/channels"
-	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
 	"github.com/Alexander-D-Karpov/concord/internal/guilds"
+	"github.com/Alexander-D-Karpov/concord/internal/permissions"
+	"github.com/Alexander-D-Karpov/concord/internal/perms"
 	"github.com/Alexander-D-Karpov/concord/internal/voiceassign"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -24,41 +25,26 @@ import (
 type guildGateway struct {
 	service *guilds.Service
 	repo    *guilds.Repository
+	perms   perms.Checker
 }
 
 // newGuildGateway builds the adapter satisfying invites.GuildGateway.
-func newGuildGateway(service *guilds.Service, repo *guilds.Repository) *guildGateway {
-	return &guildGateway{service: service, repo: repo}
+func newGuildGateway(service *guilds.Service, repo *guilds.Repository, checker perms.Checker) *guildGateway {
+	return &guildGateway{service: service, repo: repo, perms: checker}
 }
 
-// CanManageInvites allows guild moderators, admins, and the owner to manage
-// invites. It reads membership directly rather than reusing the guilds service's
-// internal rank checks, which are unexported; the rule is intentionally simple and
-// is superseded by a MANAGE_INVITES permission once the permission system lands.
+// CanManageInvites defers to the permission system: managing invites is the
+// CREATE_INVITE permission, which @everyone carries by default and a guild can
+// revoke by editing that role. This is what the old who_can_invite setting became.
 func (g *guildGateway) CanManageInvites(ctx context.Context, guildID, userID uuid.UUID) error {
-	member, err := g.repo.GetMember(ctx, guildID, userID)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			return errors.Forbidden("not a member of this guild")
-		}
-		return errors.Internal("failed to load guild member", err)
-	}
-	switch member.Role {
-	case guilds.RoleModerator, guilds.RoleAdmin:
-		return nil
-	}
-	guild, err := g.repo.GetByID(ctx, guildID)
-	if err == nil && guild.OwnerID == userID {
-		return nil
-	}
-	return errors.Forbidden("you may not manage invites for this guild")
+	return g.perms.RequireGuild(ctx, guildID, userID, permissions.CreateInvite)
 }
 
 // JoinFromInvite adds userID to guildID. The ban check and member cap live in
 // guilds.Service.AddMember, which also emits MemberJoined, so an invite-driven
 // join is indistinguishable from any other.
 func (g *guildGateway) JoinFromInvite(ctx context.Context, guildID, userID uuid.UUID) (*commonv1.Guild, *commonv1.GuildMember, error) {
-	if err := g.service.AddMember(ctx, guildID, userID, guilds.RoleMember); err != nil {
+	if err := g.service.AddMember(ctx, guildID, userID); err != nil {
 		return nil, nil, err
 	}
 	guild, err := g.repo.GetByID(ctx, guildID)
@@ -135,9 +121,11 @@ func memberToProto(m *guilds.Member) *commonv1.GuildMember {
 	out := &commonv1.GuildMember{
 		GuildId:  m.GuildID.String(),
 		UserId:   m.UserID.String(),
-		Role:     roleStringToProto(m.Role),
 		Status:   m.Status,
 		JoinedAt: timestamppb.New(m.JoinedAt),
+	}
+	for _, id := range m.RoleIDs {
+		out.RoleIds = append(out.RoleIds, id.String())
 	}
 	if m.Nickname != nil {
 		out.Nickname = *m.Nickname
@@ -149,20 +137,6 @@ func memberToProto(m *guilds.Member) *commonv1.GuildMember {
 		out.TimeoutUntil = timestamppb.New(*m.TimeoutUntil)
 	}
 	return out
-}
-
-// roleStringToProto maps the stored role string onto the wire enum.
-func roleStringToProto(role string) commonv1.Role {
-	switch role {
-	case guilds.RoleAdmin:
-		return commonv1.Role_ROLE_ADMIN
-	case guilds.RoleModerator:
-		return commonv1.Role_ROLE_MODERATOR
-	case guilds.RoleMember:
-		return commonv1.Role_ROLE_MEMBER
-	default:
-		return commonv1.Role_ROLE_UNSPECIFIED
-	}
 }
 
 // guildVoiceEvictor isolates a kicked or banned member from every live voice call

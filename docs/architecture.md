@@ -92,10 +92,16 @@ recorders/parsers, no handler).
 - **`internal/auth/interceptor`** — gRPC unary+stream auth interceptors; inject user identity into
   context. Two allowlists: `publicMethods` (skip auth — login/register/refresh/reflection/health)
   and `machineAuthMethods`. **Any new public RPC must be added to `publicMethods` or it 401s.**
-- **`internal/authz`** — in-memory RBAC (member/moderator/admin) + cache-backed permission checks.
-  Role assignments are **not persisted** (in-memory only). `InvalidateUser` drops a user's cached
-  decisions via a SCAN-based pattern delete; otherwise a decision clears on TTL expiry. (The package
-  has no production callers yet.)
+- **`internal/permissions`** — the permission catalog and resolver. A pure leaf package (imports
+  nothing from `internal/`) holding the 63-bit `Bits` type, the named permission constants, and the
+  `Base`/`InChannel` resolution functions. Bit 63 is permanently reserved: `int64` and `BIGINT` are
+  both signed. No I/O, so the resolution rules are unit-testable in isolation.
+- **`internal/perms`** — the `Checker`: loads a permission snapshot from Postgres and answers
+  `Guild`/`Channel`/`Require*` queries, plus role and channel-overwrite CRUD. Caching is
+  **epoch-stamped** (`permepoch:<guild>` bumped by one `INCR`, value keys embedding the epoch) so
+  invalidation is atomic and never a `SCAN` — a partial `SCAN`+`DEL` would leave a stale *allow*,
+  which is a security bug rather than a stale read. A read costs two sequential round trips by
+  design; the epoch is deliberately not cached in-process.
 - **`internal/security`** — TLS config helpers. `LoadTLSConfig` = mTLS with CA pool; `ServerTLSConfig`
   = server cert only. Pick by trust direction.
 - **`internal/registry`** — voice-server registry: servers register/heartbeat, are ranked by
@@ -160,13 +166,21 @@ recorders/parsers, no handler).
   status, batch lookups. `PresenceManager` keeps presence in an **in-memory map** (per-process, lost
   on restart); status changes broadcast — only when the effective status actually changes — to the
   user's friends and their shared rooms.
-- **`internal/rooms`** — room CRUD, membership storage (members/roles/nicknames), invites,
-  voice-server attachment. **Owns the room, membership, and room-invite tables** (role and nickname
-  are columns on the membership table, not separate tables) even though `membership` is separate. Has
-  a cache variant.
-- **`internal/membership`** — invite/accept/reject/remove/set-role/nickname logic. No repo — persists
-  through `rooms.Repository`. Calls an injected `KeyRotator` only on member **removal** (rotating the
-  room's voice key so the removed member loses access); invite/accept/reject/set-role/nickname do not.
+- **`internal/guilds`** — the server container: guild CRUD, discovery, guild-level membership,
+  bans, voice mutes, settings and word filters. Owns `guilds`, `guild_members`, `guild_bans`,
+  `guild_voice_mutes`, `guild_settings`, `guild_word_filters`. Has a cache variant. Writes the audit
+  trail that `internal/admin` reads, and calls an injected `VoiceEvictor` on member removal (which
+  covers leave, kick and ban through one shared exit path) so a removed member loses live voice.
+- **`internal/channels`** — channels within a guild: CRUD, tree ordering, voice-server attachment,
+  slow mode. **Every membership read goes through the `channel_members` view**, never
+  `guild_members` directly — the view is the seam that lets permission changes rewrite one view body
+  instead of every query, and a direct read becomes a silent bypass. `Reorder` is the only writer of
+  the `parent_id`/`parent_type` pair, so `Update` deliberately ignores tree placement.
+- **`internal/invites`** — code-first guild invites with expiry, use limits, vanity urls, and an
+  addressed-invite inbox. Claiming is one conditional `UPDATE`; a read-then-write would let two
+  concurrent joins both pass a `max_uses` check. Invalid, expired, revoked and wrong-recipient codes
+  are deliberately indistinguishable so the endpoint is not an oracle. It does not import `guilds`:
+  the join is completed through a `GuildGateway` adapter wired in the composition root.
 - **`internal/chat`** — room text messaging: send/edit/delete, reactions, pins, threads, search,
   mentions. Files use `handlers.go` (plural). `SendMessage` enforces slow-mode and fires mention
   notifications as a side effect.
@@ -186,18 +200,14 @@ recorders/parsers, no handler).
   `StartHealthChecker` is a blocking loop (main runs it in a goroutine) that marks lapsed servers
   offline, evicts their sessions, and notifies affected users to rejoin — nothing is re-homed in
   place; reassignment happens when those users reconnect.
-- **`internal/admin`** — moderation (kick/ban/unban/mute, list bans/mutes/audit-log) plus per-room
-  settings (`GetRoomSettings`/`UpdateRoomSettings`); re-checks role from DB before acting, broadcasts
-  via Hub, and writes audit records. Ban/mute/settings storage lives in `rooms.Repository`, so **bans
-  are enforced** at `membership.AcceptRoomInvite` and the voice-join gate (`call.requireMember`), and
-  settings drive enforcement in membership (who-can-invite, atomic member-cap), chat (who-can-post,
-  word filter on send + edit), and the retention purger. Kick/ban also **isolate the target from live
-  voice** via an injected `VoiceEvictor` — it clears their session placement then rotates the room key
-  so remaining members re-key and the evicted user can no longer decrypt or be decrypted (it does not
-  force-close their UDP socket; that would need a voice-server control RPC). Content toggles
-  (link/gif/sticker) and require-approval are advisory (stored, client-honored).
-- **`internal/retention`** — background purger (`RunPurger`) that soft-deletes messages older than a
-  room's `retention_days` setting; wired into concord-api's background loops.
+- **`internal/admin`** — **audit-log reader only.** Moderation itself lives in `internal/guilds`;
+  keeping a second copy here meant two independent ban paths, which is a defect waiting to happen.
+  `ListAuditLog` filters by action, actor and time range and surfaces the ip/user-agent/metadata the
+  old proto dropped. It does not import `guilds` — the moderator check arrives as a consumer-side
+  `GuildAuthorizer` interface so the rank rules stay defined once.
+- **`internal/retention`** — background purger (`RunPurger`) that soft-deletes messages older than
+  the **guild's** `retention_days` setting (a three-way join through `channels`, since retention
+  widened from per-room to per-guild); wired into concord-api's background loops.
 - **`internal/audit`** — records moderation events to the `audit_log` table (`Log`/`List`, with
   `LogKick`/`LogBan` helpers); IDs are stored as TEXT so history survives room/user deletion.
 - **`internal/features`** (+ `gifprovider`) — aggregate "extra messaging" service: forwards,

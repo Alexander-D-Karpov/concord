@@ -18,6 +18,7 @@ import (
 	invitesv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/invites/v1"
 	pushv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/push/v1"
 	registryv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/registry/v1"
+	rolesv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/roles/v1"
 	unfurlv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/unfurl/v1"
 	usersv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/users/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/middleware"
@@ -82,6 +83,7 @@ func (g *Gateway) Init(ctx context.Context) error {
 		channelsv1.RegisterChannelsServiceHandlerFromEndpoint,
 		chatv1.RegisterChatServiceHandlerFromEndpoint,
 		invitesv1.RegisterInvitesServiceHandlerFromEndpoint,
+		rolesv1.RegisterRolesServiceHandlerFromEndpoint,
 		callv1.RegisterCallServiceHandlerFromEndpoint,
 		registryv1.RegisterRegistryServiceHandlerFromEndpoint,
 		friendsv1.RegisterFriendsServiceHandlerFromEndpoint,

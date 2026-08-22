@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/Alexander-D-Karpov/concord/internal/audit"
+	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/google/uuid"
 )
 
@@ -30,8 +31,6 @@ const (
 	AuditMemberVoiceMute = "member.voice_mute"
 	// AuditMemberVoiceUnmute records a guild-wide voice mute being lifted.
 	AuditMemberVoiceUnmute = "member.voice_unmute"
-	// AuditMemberRoleUpdate records a change to a member's legacy_role.
-	AuditMemberRoleUpdate = "member.role_update"
 	// AuditGuildSettingsUpdate records a settings replacement.
 	AuditGuildSettingsUpdate = "guild.settings_update"
 	// AuditGuildOwnershipTransfer records ownership moving to another member.
@@ -142,16 +141,23 @@ func auditDurationMeta(reason string, duration time.Duration) map[string]interfa
 	return meta
 }
 
-// RequireModeratorAccess reports whether the authenticated caller holds at least
-// moderator rank in guildID, returning nil when they do and the same Forbidden /
-// Unauthorized errors the moderation RPCs use when they do not.
+// RequireModeratorAccess reports whether the authenticated caller may read this
+// guild's moderation records, returning nil when they may and the same Forbidden /
+// Unauthorized errors the moderation RPCs use when they may not.
 //
-// It is exported so that packages which act on guild-scoped data they do not own
-// — internal/admin reading the audit trail is the case that exists — can reuse
-// this package's authorization instead of reimplementing the rank ladder against
-// guild_members. action names the attempted operation and appears in the error
-// message.
-func (s *Service) RequireModeratorAccess(ctx context.Context, guildID, action string) error {
-	_, err := s.requireModerator(ctx, guildID, action)
+// The gate is the VIEW_AUDIT_LOG permission. The name predates the permission
+// system — when the only authorization signal was a three-value rank, "is a
+// moderator" and "may read the trail" were the same statement — and is kept
+// because internal/admin depends on this method by structural interface.
+//
+// The second string parameter used to name the attempted action for the error
+// message and is now ignored: the checker's Forbidden error names the exact
+// permission bits the caller lacked, which is strictly more useful than a verb.
+//
+// It is exported so that packages acting on guild-scoped data they do not own —
+// internal/admin reading the audit trail is the case that exists — reuse this
+// package's authorization instead of resolving permissions of their own.
+func (s *Service) RequireModeratorAccess(ctx context.Context, guildID string, _ string) error {
+	_, err := s.requirePerm(ctx, guildID, permissions.ViewAuditLog)
 	return err
 }

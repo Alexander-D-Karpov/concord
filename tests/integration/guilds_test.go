@@ -42,10 +42,12 @@ func TestGuildCreationAndMembership(t *testing.T) {
 	require.NoError(t, guildsRepo.Create(ctx, guild))
 	assert.NotEqual(t, uuid.Nil, guild.ID)
 
-	// Creating a guild makes the owner an admin member in the same transaction.
+	// Creating a guild makes the creator a member in the same transaction. Their
+	// authority comes from guilds.owner_id, not from a role: the resolver gives the
+	// owner every permission unconditionally.
 	owner, err := guildsRepo.GetMember(ctx, guild.ID, user.ID)
 	require.NoError(t, err)
-	assert.Equal(t, "admin", owner.Role)
+	require.Equal(t, user.ID, owner.UserID)
 
 	channel := &channels.Channel{GuildID: guild.ID, Name: "general", Type: channels.TypeText, CreatedBy: user.ID}
 	require.NoError(t, channelsRepo.Create(ctx, channel))
@@ -63,14 +65,6 @@ func TestGuildCreationAndMembership(t *testing.T) {
 	members, err := channelsRepo.ListMembers(ctx, channel.ID)
 	require.NoError(t, err)
 	assert.Len(t, members, 1)
-
-	changed, err := guildsRepo.SetMemberRole(ctx, guild.ID, user.ID, "member")
-	require.NoError(t, err)
-	assert.True(t, changed)
-
-	reloaded, err := guildsRepo.GetMember(ctx, guild.ID, user.ID)
-	require.NoError(t, err)
-	assert.Equal(t, "member", reloaded.Role)
 
 	require.NoError(t, guildsRepo.RemoveMember(ctx, guild.ID, user.ID))
 	if eventsHub != nil {

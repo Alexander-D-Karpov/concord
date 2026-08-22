@@ -6,13 +6,6 @@ option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1;
 
 import "google/protobuf/timestamp.proto";
 
-enum Role {
-  ROLE_UNSPECIFIED = 0;
-  ROLE_MEMBER = 1;
-  ROLE_MODERATOR = 2;
-  ROLE_ADMIN = 3;
-}
-
 message User {
   string id = 1;
   string handle = 2;
@@ -67,6 +60,10 @@ message Guild {
   string afk_channel_id = 16;
   int32 afk_timeout_secs = 17;
   google.protobuf.Timestamp created_at = 18;
+
+  // The requesting caller's effective guild permissions, decimal int64 as a
+  // string, so a client never reimplements the resolution rules.
+  string permissions = 19;
 }
 
 // Channel is a single text or voice space inside a guild.
@@ -89,6 +86,10 @@ message Channel {
   string region = 21;
   int32 bitrate = 22;
   int32 user_limit = 23;
+
+  // The requesting caller's effective permissions in this channel, decimal int64
+  // as a string.
+  string permissions = 30;
 }
 
 // GuildMember is a user's membership of a guild. Membership is guild-level;
@@ -96,12 +97,45 @@ message Channel {
 message GuildMember {
   string guild_id = 1;
   string user_id = 2;
-  Role role = 3;
   string nickname = 4;
   string avatar_url = 5;        // per-guild avatar, overrides the account avatar
   google.protobuf.Timestamp joined_at = 6;
   google.protobuf.Timestamp timeout_until = 7;
   string status = 8;
+  repeated string role_ids = 9;
+
+  // Effective guild-level permissions as a decimal int64 in a string. Populated
+  // only for callers holding MANAGE_ROLES; empty otherwise.
+  string permissions = 10;
+
+  // Replaced by role_ids: a member holds a set of roles, not one enum value.
+  reserved 3;
+  reserved "role";
+}
+
+// GuildRole is a named, ordered, colored permission grant within a guild.
+// position orders the hierarchy; 0 is always @everyone.
+message GuildRole {
+  string id = 1;
+  string guild_id = 2;
+  string name = 3;
+  int32 color = 4;              // 0xRRGGBB, 0 = inherit
+  int32 position = 5;
+  string permissions = 6;       // decimal int64 as string
+  bool hoist = 7;
+  bool mentionable = 8;
+  bool managed = 9;             // system-owned, not user-editable
+  bool is_default = 10;         // the @everyone role
+}
+
+// ChannelOverwrite adjusts permissions for one role or member in one channel.
+// allow and deny are disjoint; the database enforces it.
+message ChannelOverwrite {
+  string channel_id = 1;
+  string target_id = 2;
+  string target_type = 3;       // "role" | "member"
+  string allow = 4;             // decimal int64 as string
+  string deny = 5;
 }
 
 // Invite is a join code for a guild. target_user_id set means the invite is

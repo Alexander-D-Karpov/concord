@@ -8,12 +8,18 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/channels"
 	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/infra"
+	"github.com/Alexander-D-Karpov/concord/internal/perms"
 	"github.com/Alexander-D-Karpov/concord/internal/testutil"
 	"github.com/google/uuid"
 )
 
 // newPolicyTestService builds a minimal chat.Service (no hub/slowmode/mentions) for
 // exercising SendMessage's content policy against a live database.
+//
+// A real perms.Service is wired in rather than a fake: SendMessage now refuses to
+// run without a checker, and the point of these tests is the content policy that
+// sits *after* the permission gate, so the gate has to actually pass. A nil cache
+// is a supported configuration — every call resolves straight from Postgres.
 func newPolicyTestService(t *testing.T) (*Service, *guilds.Repository) {
 	t.Helper()
 	pool := testutil.Pool(t)
@@ -21,6 +27,7 @@ func newPolicyTestService(t *testing.T) (*Service, *guilds.Repository) {
 	channelsRepo := channels.NewRepository(pool)
 	guildsRepo := guilds.NewRepository(pool)
 	svc := NewService(repo, channelsRepo, guildsRepo, nil, nil, nil, nil, nil, nil)
+	svc.SetPermissionChecker(perms.NewService(pool, nil))
 	return svc, guildsRepo
 }
 
@@ -46,7 +53,10 @@ func TestSendMessageWordFilterCensor(t *testing.T) {
 
 	owner := testutil.SeedUser(t, pool, "owner-"+uuid.NewString()[:8])
 	room := testutil.SeedRoom(t, pool, owner, 0)
-	testutil.SeedMembership(t, pool, room, owner, "admin")
+	// The guild owner resolves to every permission, so no role grant is needed for
+	// SendMessages; the membership row still is, since a non-member resolves to
+	// nothing at all.
+	testutil.SeedMembership(t, pool, room, owner, "member")
 
 	guildID := guildOf(t, room)
 	s, _ := guildsRepo.GetSettings(ctx, guildID)
@@ -55,8 +65,8 @@ func TestSendMessageWordFilterCensor(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	adminCtx := interceptor.ContextWithAuth(ctx, owner.String(), "owner", nil)
-	msg, err := svc.SendMessage(adminCtx, SendMessageParams{
+	ownerCtx := interceptor.ContextWithAuth(ctx, owner.String(), "owner", nil)
+	msg, err := svc.SendMessage(ownerCtx, SendMessageParams{
 		RoomID:  room.String(),
 		Content: "this BadWord and badword but not badwordy",
 	})
@@ -70,7 +80,7 @@ func TestSendMessageWordFilterCensor(t *testing.T) {
 	}
 
 	// Editing must also censor — otherwise the filter is trivially bypassed.
-	edited, err := svc.EditMessage(adminCtx, room.String(), msg.ID, "sneaky badword edit")
+	edited, err := svc.EditMessage(ownerCtx, room.String(), msg.ID, "sneaky badword edit")
 	if err != nil {
 		t.Fatalf("EditMessage: %v", err)
 	}

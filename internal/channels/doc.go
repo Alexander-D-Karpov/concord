@@ -7,23 +7,41 @@
 // knows anything about community-level concerns (guild settings, bans, invites)
 // — those belong to the guilds package.
 //
-// # Membership is read through channel_members, never guild_members
+// # channel_members is a membership seam, not an access-control boundary
 //
-// Migration 024 creates the channel_members view as the single read seam for
-// "may this user see this channel". Every membership query in this package goes
-// through it. That is not a stylistic preference: T2 rewrites the view body to
-// subtract per-channel VIEW_CHANNEL denials, so a query that asks a channel
-// question of guild_members directly keeps returning members that the view would
-// by then exclude — a silent permission bypass that no compiler catches. The view
-// exposes the channel id as room_id, because child tables (messages.room_id,
+// The channel_members view answers one question: is this user in the guild that
+// owns this channel. Migration 028 rebuilt it without its role column and
+// deliberately did NOT teach it to subtract VIEW_CHANNEL denials — expressing the
+// resolution order (@everyone, then role overwrites, then the member overwrite) in
+// SQL would be a second implementation of a rule internal/permissions already
+// owns, and two implementations of one authorization rule drift.
+//
+// So the view is used for enumeration (who should be told about this channel,
+// whose cached channel list needs dropping) and never as an answer to "may they".
+// It exposes the channel id as room_id, because child tables (messages.room_id,
 // room_read_status.room_id) still spell it that way.
 //
-// # Layering
+// # Authorization
 //
-// Repository performs no authorization at all; Service is the only layer that
-// reads the caller identity, and it treats channel_members.role ("member" /
-// "moderator" / "admin") as the authoritative role signal. Manage-channel
-// operations require "admin". Handler is a pure proto translation layer.
+// Repository performs no authorization at all. Service is the only layer that
+// reads the caller identity, and every decision it makes runs through a
+// perms.Checker installed with SetPermissionChecker:
+//
+//	GetChannel, ListChannels                              VIEW_CHANNEL (per channel)
+//	CreateChannel, UpdateChannel, DeleteChannel,
+//	ReorderChannels, SetChannelSlowMode                   MANAGE_CHANNELS (guild-wide)
+//	AttachVoiceServer                                     MANAGE_VOICE_SERVER
+//
+// ListChannels filters per channel rather than gating the whole list, which is
+// what actually keeps a private channel out of a sidebar. A Service with no
+// checker installed refuses everything; treating an unwired checker as
+// "unrestricted" would publish every private channel in the deployment without a
+// single failing request to notice it by.
+//
+// Creating and deleting a channel both change which overwrites exist, so both bump
+// the guild's permission-cache epoch after the write commits.
+//
+// Handler is a pure proto translation layer.
 //
 // Caching is active only when the repository is built with NewRepositoryWithCache.
 // The per-user channel-id list is cached under "u:<user>:rooms", a key name that

@@ -21,20 +21,21 @@ func settingsCacheKey(guildID uuid.UUID) string {
 // GuildSettings is the full set of per-guild settings: the scalar columns of
 // guild_settings plus the word list from guild_word_filters.
 //
-// Two fields that the old room settings carried are deliberately absent.
-// who_can_post is gone because a later permission system expresses it as a
-// SEND_MESSAGES overwrite, and encoding it twice would give two answers.
-// slow_mode_interval and is_private are gone because they moved: slow mode is a
-// per-channel concern and lives on channels, and public/private is is_public on
-// the guild row itself.
+// Three policy fields the old room settings carried are deliberately absent,
+// because each is now expressed as a permission and encoding a rule twice gives
+// two answers to one question. who_can_post is the SEND_MESSAGES bit;
+// who_can_invite is the CREATE_INVITE bit on the guild's @everyone role
+// (migration 028 folded the column into it and then dropped it). slow_mode_interval
+// and is_private are absent for a different reason — they moved: slow mode is a
+// per-channel concern and lives on channels, and public/private is is_public on the
+// guild row itself.
 type GuildSettings struct {
-	WhoCanInvite        string // "member" | "moderator"
-	RequireApproval     bool   // advisory
-	MemberCap           int    // 0 = unlimited
-	RetentionDays       int    // 0 = keep forever
-	LinkPreviewsEnabled bool   // advisory
-	GifsEnabled         bool   // advisory
-	StickersEnabled     bool   // advisory
+	RequireApproval     bool // advisory
+	MemberCap           int  // 0 = unlimited
+	RetentionDays       int  // 0 = keep forever
+	LinkPreviewsEnabled bool // advisory
+	GifsEnabled         bool // advisory
+	StickersEnabled     bool // advisory
 	WordFilters         []string
 }
 
@@ -44,7 +45,6 @@ type GuildSettings struct {
 // common case rather than a fallback.
 func defaultGuildSettings() GuildSettings {
 	return GuildSettings{
-		WhoCanInvite:        "member",
 		LinkPreviewsEnabled: true,
 		GifsEnabled:         true,
 		StickersEnabled:     true,
@@ -65,11 +65,11 @@ func (r *Repository) GetSettings(ctx context.Context, guildID uuid.UUID) (GuildS
 	s := defaultGuildSettings()
 
 	err := r.pool.QueryRow(ctx, `
-		SELECT who_can_invite, require_approval, member_cap, retention_days,
+		SELECT require_approval, member_cap, retention_days,
 		       link_previews_enabled, gifs_enabled, stickers_enabled
 		FROM guild_settings WHERE guild_id = $1
 	`, guildID).Scan(
-		&s.WhoCanInvite, &s.RequireApproval, &s.MemberCap, &s.RetentionDays,
+		&s.RequireApproval, &s.MemberCap, &s.RetentionDays,
 		&s.LinkPreviewsEnabled, &s.GifsEnabled, &s.StickersEnabled,
 	)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -100,11 +100,10 @@ func (r *Repository) UpdateSettings(ctx context.Context, guildID uuid.UUID, s Gu
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO guild_settings
-			(guild_id, who_can_invite, require_approval, member_cap, retention_days,
+			(guild_id, require_approval, member_cap, retention_days,
 			 link_previews_enabled, gifs_enabled, stickers_enabled, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
 		ON CONFLICT (guild_id) DO UPDATE SET
-			who_can_invite = EXCLUDED.who_can_invite,
 			require_approval = EXCLUDED.require_approval,
 			member_cap = EXCLUDED.member_cap,
 			retention_days = EXCLUDED.retention_days,
@@ -112,7 +111,7 @@ func (r *Repository) UpdateSettings(ctx context.Context, guildID uuid.UUID, s Gu
 			gifs_enabled = EXCLUDED.gifs_enabled,
 			stickers_enabled = EXCLUDED.stickers_enabled,
 			updated_at = NOW()
-	`, guildID, s.WhoCanInvite, s.RequireApproval, s.MemberCap, s.RetentionDays,
+	`, guildID, s.RequireApproval, s.MemberCap, s.RetentionDays,
 		s.LinkPreviewsEnabled, s.GifsEnabled, s.StickersEnabled,
 	); err != nil {
 		return err

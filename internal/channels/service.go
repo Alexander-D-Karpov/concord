@@ -8,17 +8,11 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
 	"github.com/Alexander-D-Karpov/concord/internal/events"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
+	"github.com/Alexander-D-Karpov/concord/internal/permissions"
+	"github.com/Alexander-D-Karpov/concord/internal/perms"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
-
-// roleAdmin is the only role permitted to manage channels in T1.
-//
-// channel_members.role is the whole role vocabulary available before T2
-// introduces real permission bits, so "can manage channels" collapses to a
-// string comparison here. Every manage-channel path routes through
-// requireGuildAdmin/requireChannelAdmin so that T2 has one place to replace.
-const roleAdmin = "admin"
 
 // defaultVoiceBitrate mirrors the channels.bitrate column default. An explicit
 // INSERT column list bypasses the DEFAULT, so a voice channel created with an
@@ -26,24 +20,59 @@ const roleAdmin = "admin"
 // row.
 const defaultVoiceBitrate = 64000
 
-// Service holds channel CRUD business logic: it enforces admin-only mutations,
-// keeps the sidebar tree consistent, and broadcasts channel lifecycle events via
-// the hub. cache may be nil, disabling per-user list invalidation; hub may be nil,
-// disabling real-time fan-out.
+// Service holds channel CRUD business logic: it enforces the permissions that
+// govern channels, keeps the sidebar tree consistent, and broadcasts channel
+// lifecycle events via the hub. cache may be nil, disabling per-user list
+// invalidation; hub may be nil, disabling real-time fan-out.
+//
+// perms is the one dependency that is not optional: with no checker installed
+// every method that reads or writes a channel is refused.
 type Service struct {
 	repo  *Repository
 	hub   *events.Hub
 	cache *cache.AsidePattern
+	perms perms.Checker
 }
 
 // NewService assembles the channels Service; a nil aside disables list cache
-// invalidation and a nil hub disables event fan-out.
+// invalidation and a nil hub disables event fan-out. The permission checker is
+// installed separately with SetPermissionChecker.
 func NewService(repo *Repository, hub *events.Hub, aside *cache.AsidePattern) *Service {
 	return &Service{
 		repo:  repo,
 		hub:   hub,
 		cache: aside,
 	}
+}
+
+// SetPermissionChecker installs the permission checker this service authorizes
+// through. The composition root must call it.
+func (s *Service) SetPermissionChecker(c perms.Checker) { s.perms = c }
+
+// checker returns the installed permission checker, or an error if there is none.
+//
+// Failing closed is deliberate and must stay that way. Channel visibility is the
+// only thing keeping a private channel private, so a service that treated a
+// missing checker as "no restrictions" would expose every private channel in
+// every guild the moment someone forgot a line in the composition root — silently,
+// and with no failing request to notice it by.
+func (s *Service) checker() (perms.Checker, error) {
+	if s.perms == nil {
+		return nil, errors.Internal("permission checker not configured", nil)
+	}
+	return s.perms, nil
+}
+
+// bumpEpoch invalidates every cached permission decision for a guild, after a
+// committed write that changed what overwrites exist in it. Creating or deleting a
+// channel does exactly that: the channel's overwrite rows appear or cascade away,
+// and a cached per-channel answer computed from the old set would outlive them by
+// up to 30 seconds.
+func (s *Service) bumpEpoch(ctx context.Context, guildID uuid.UUID) {
+	if s.perms == nil {
+		return
+	}
+	s.perms.BumpEpoch(ctx, guildID)
 }
 
 // caller returns the authenticated user id from ctx as both string and UUID.
@@ -63,76 +92,54 @@ func (s *Service) caller(ctx context.Context) (string, uuid.UUID, error) {
 	return userID, userUUID, nil
 }
 
-// guildRole resolves the caller's role in a guild through the channel_members
-// view, falling back to the guild owner record.
-//
-// The fallback is not a shortcut around the view: the view is a join over
-// channels, so it answers nothing at all for a guild whose channels have all been
-// deleted, and without the fallback such a guild could never get a channel again.
-// The owner is an admin by construction (migration 025 forces it), so the
-// fallback can only ever grant what the view would have granted anyway.
-func (s *Service) guildRole(ctx context.Context, guildID, userID uuid.UUID) (string, error) {
-	role, err := s.repo.RoleFor(ctx, guildID, userID)
-	if err == nil {
-		return role, nil
-	}
-	if !errors.IsNotFound(err) {
-		return "", err
-	}
-
-	owner, ownerErr := s.repo.IsGuildOwner(ctx, guildID, userID)
-	if ownerErr != nil {
-		return "", ownerErr
-	}
-	if owner {
-		return roleAdmin, nil
-	}
-
-	return "", errors.Forbidden("not a member of this guild")
-}
-
-// requireGuildAdmin fails unless the caller is an admin of the guild. It is the
-// gate for operations that have no channel to hang off yet (create, reorder).
-func (s *Service) requireGuildAdmin(ctx context.Context, guildID, userID uuid.UUID) error {
-	role, err := s.guildRole(ctx, guildID, userID)
+// requireGuildPerm fails unless the caller holds p across the guild. It is the
+// gate for operations that have no channel to hang off yet (create, reorder) and
+// for the manage-channel operations, which are guild-wide authority rather than
+// per-channel: a member who may create channels may create them anywhere in the
+// guild, so scoping the check to one channel would be a narrower claim than the
+// operation makes.
+func (s *Service) requireGuildPerm(ctx context.Context, guildID, userID uuid.UUID, p permissions.Bits) error {
+	pc, err := s.checker()
 	if err != nil {
 		return err
 	}
-	if role != roleAdmin {
-		return errors.Forbidden("only admins can manage channels")
-	}
-	return nil
+	return pc.RequireGuild(ctx, guildID, userID, p)
 }
 
-// requireChannelMember loads a channel and fails unless the caller can see it.
-// The visibility question is asked of channel_members, so it will start
-// respecting per-channel denials the moment T2 rewrites the view.
-func (s *Service) requireChannelMember(ctx context.Context, channelID, userID uuid.UUID) (*Channel, error) {
+// requireChannelView loads a channel and fails unless the caller may see it.
+//
+// This is what makes a private channel private. The channel_members view answers
+// only guild membership; VIEW_CHANNEL is resolved per channel, through @everyone,
+// role overwrites and the member overwrite, and this is the only place that
+// question is asked on a read path.
+func (s *Service) requireChannelView(ctx context.Context, channelID, userID uuid.UUID) (*Channel, error) {
+	pc, err := s.checker()
+	if err != nil {
+		return nil, err
+	}
+
 	ch, err := s.repo.GetByID(ctx, channelID)
 	if err != nil {
 		return nil, err
 	}
 
-	member, err := s.repo.IsMember(ctx, channelID, userID)
-	if err != nil {
-		return nil, errors.Internal("failed to check channel membership", err)
-	}
-	if !member {
-		return nil, errors.Forbidden("not a member of this channel")
+	if err := pc.RequireChannel(ctx, channelID, userID, permissions.ViewChannel); err != nil {
+		return nil, err
 	}
 
 	return ch, nil
 }
 
-// requireChannelAdmin loads a channel and fails unless the caller is an admin of
-// its guild.
-func (s *Service) requireChannelAdmin(ctx context.Context, channelID, userID uuid.UUID) (*Channel, error) {
+// requireChannelManage loads a channel and fails unless the caller holds p in the
+// guild that owns it. The channel has to be loaded first regardless — every caller
+// needs it — so the guild id comes for free.
+func (s *Service) requireChannelManage(ctx context.Context, channelID, userID uuid.UUID, p permissions.Bits) (*Channel, error) {
 	ch, err := s.repo.GetByID(ctx, channelID)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := s.requireGuildAdmin(ctx, ch.GuildID, userID); err != nil {
+	if err := s.requireGuildPerm(ctx, ch.GuildID, userID, p); err != nil {
 		return nil, err
 	}
 
@@ -193,7 +200,7 @@ func nextPosition(existing []*Channel) int {
 	return highest + 1
 }
 
-// CreateChannel creates a channel in a guild. Only a guild admin may do so. The
+// CreateChannel creates a channel in a guild. Requires MANAGE_CHANNELS. The
 // channel is appended to the end of the sidebar; parentID (a category in the same
 // guild) and region (voice only) are optional.
 //
@@ -229,7 +236,7 @@ func (s *Service) CreateChannel(
 		return nil, errors.BadRequest("region is only valid for voice channels")
 	}
 
-	if err := s.requireGuildAdmin(ctx, guildUUID, userUUID); err != nil {
+	if err := s.requireGuildPerm(ctx, guildUUID, userUUID, permissions.ManageChannels); err != nil {
 		return nil, err
 	}
 
@@ -260,6 +267,10 @@ func (s *Service) CreateChannel(
 		return nil, errors.Internal("failed to create channel", err)
 	}
 
+	// A new channel is a new set of (empty) overwrites; nothing cached for this
+	// guild was computed with it in mind.
+	s.bumpEpoch(ctx, guildUUID)
+
 	s.fanOutGuild(ctx, ch, &streamv1.ServerEvent{
 		EventId:   uuid.New().String(),
 		CreatedAt: timestamppb.Now(),
@@ -280,7 +291,7 @@ func (s *Service) CreateChannel(
 	return ch, nil
 }
 
-// GetChannel returns a channel by id. The caller must be able to see it.
+// GetChannel returns a channel by id. Requires VIEW_CHANNEL on that channel.
 func (s *Service) GetChannel(ctx context.Context, channelID string) (*Channel, error) {
 	_, userUUID, err := s.caller(ctx)
 	if err != nil {
@@ -292,11 +303,11 @@ func (s *Service) GetChannel(ctx context.Context, channelID string) (*Channel, e
 		return nil, errors.BadRequest("invalid channel id")
 	}
 
-	return s.requireChannelMember(ctx, channelUUID, userUUID)
+	return s.requireChannelView(ctx, channelUUID, userUUID)
 }
 
 // UpdateChannel applies partial updates (nil pointers leave a field unchanged; an
-// empty name is ignored) to a channel. Only a guild admin may update it.
+// empty name is ignored) to a channel. Requires MANAGE_CHANNELS.
 //
 // Bitrate and userLimit are rejected on non-voice channels rather than silently
 // stored, so a client that sends them against a text channel learns it is
@@ -322,7 +333,7 @@ func (s *Service) UpdateChannel(
 		return nil, errors.BadRequest("invalid channel id")
 	}
 
-	ch, err := s.requireChannelAdmin(ctx, channelUUID, userUUID)
+	ch, err := s.requireChannelManage(ctx, channelUUID, userUUID, permissions.ManageChannels)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +390,7 @@ func (s *Service) UpdateChannel(
 	return ch, nil
 }
 
-// DeleteChannel soft-deletes a channel. Only a guild admin may delete it.
+// DeleteChannel soft-deletes a channel. Requires MANAGE_CHANNELS.
 //
 // The ChannelDeleted broadcast happens before the per-user cache invalidation
 // because the event is what removes the channel from a connected client's
@@ -395,7 +406,7 @@ func (s *Service) DeleteChannel(ctx context.Context, channelID string) error {
 		return errors.BadRequest("invalid channel id")
 	}
 
-	ch, err := s.requireChannelAdmin(ctx, channelUUID, userUUID)
+	ch, err := s.requireChannelManage(ctx, channelUUID, userUUID, permissions.ManageChannels)
 	if err != nil {
 		return err
 	}
@@ -408,6 +419,10 @@ func (s *Service) DeleteChannel(ctx context.Context, channelID string) error {
 	if err := s.repo.Delete(ctx, channelUUID); err != nil {
 		return errors.Internal("failed to delete channel", err)
 	}
+
+	// The channel's overwrites are gone with it, so any cached decision that was
+	// computed from them is now an answer about a channel that no longer exists.
+	s.bumpEpoch(ctx, ch.GuildID)
 
 	s.broadcastToChannel(channelID, &streamv1.ServerEvent{
 		EventId:   uuid.New().String(),
@@ -428,8 +443,21 @@ func (s *Service) DeleteChannel(ctx context.Context, channelID string) error {
 	return nil
 }
 
-// ListChannels returns a guild's channels in sidebar order. The caller must be a
-// member of the guild.
+// ListChannels returns the guild's channels the caller may see, in sidebar order.
+//
+// Every channel is filtered on VIEW_CHANNEL individually rather than the list
+// being gated as a whole, because that is the only filtering that makes a private
+// channel private: a member of the guild who has been denied one channel must not
+// learn its name from the sidebar. A non-member holds no bits anywhere and so
+// receives an empty list, which also means the endpoint is not an oracle for which
+// guild ids exist.
+//
+// The cost is one permission resolution per channel. That is deliberate: the
+// resolution order (@everyone, role overwrites, member overwrite) is implemented
+// once, in internal/permissions, and a bulk SQL shortcut here would be a second
+// implementation of the same rule — which is how the two come to disagree.
+// Resolutions are cached per (channel, user), so the repeat cost falls on the
+// first call after an epoch bump.
 func (s *Service) ListChannels(ctx context.Context, guildID string) ([]*Channel, error) {
 	_, userUUID, err := s.caller(ctx)
 	if err != nil {
@@ -441,7 +469,8 @@ func (s *Service) ListChannels(ctx context.Context, guildID string) ([]*Channel,
 		return nil, errors.BadRequest("invalid guild id")
 	}
 
-	if _, err := s.guildRole(ctx, guildUUID, userUUID); err != nil {
+	pc, err := s.checker()
+	if err != nil {
 		return nil, err
 	}
 
@@ -450,11 +479,22 @@ func (s *Service) ListChannels(ctx context.Context, guildID string) ([]*Channel,
 		return nil, errors.Internal("failed to list channels", err)
 	}
 
-	return channels, nil
+	visible := make([]*Channel, 0, len(channels))
+	for _, ch := range channels {
+		bits, err := pc.Channel(ctx, ch.ID, userUUID)
+		if err != nil {
+			return nil, err
+		}
+		if bits.Has(permissions.ViewChannel) {
+			visible = append(visible, ch)
+		}
+	}
+
+	return visible, nil
 }
 
 // ReorderChannels applies a batch of moves and returns the guild's channel list
-// as it stands afterwards. Only a guild admin may reorder.
+// as it stands afterwards. Requires MANAGE_CHANNELS.
 //
 // Every referenced parent is validated before the transaction opens, so an
 // invalid move is rejected without touching any row; the repository then applies
@@ -476,7 +516,7 @@ func (s *Service) ReorderChannels(ctx context.Context, guildID string, moves []C
 		return nil, errors.BadRequest("at least one move is required")
 	}
 
-	if err := s.requireGuildAdmin(ctx, guildUUID, userUUID); err != nil {
+	if err := s.requireGuildPerm(ctx, guildUUID, userUUID, permissions.ManageChannels); err != nil {
 		return nil, err
 	}
 
@@ -541,9 +581,10 @@ func (s *Service) ReorderChannels(ctx context.Context, guildID string, moves []C
 }
 
 // AttachVoiceServer pins a voice channel to a media server and returns the
-// refreshed channel. Only a guild admin may do this, and only for a voice
-// channel: attaching a server to a text channel would create a room the SFU can
-// never be told about.
+// refreshed channel. Requires MANAGE_VOICE_SERVER — a separate bit from
+// MANAGE_CHANNELS because choosing which media server carries a guild's audio is
+// infrastructure, not sidebar administration. Voice channels only: attaching a
+// server to a text channel would create a room the SFU can never be told about.
 func (s *Service) AttachVoiceServer(ctx context.Context, channelID string, voiceServerID string) (*Channel, error) {
 	_, userUUID, err := s.caller(ctx)
 	if err != nil {
@@ -560,7 +601,7 @@ func (s *Service) AttachVoiceServer(ctx context.Context, channelID string, voice
 		return nil, errors.BadRequest("invalid voice server id")
 	}
 
-	ch, err := s.requireChannelAdmin(ctx, channelUUID, userUUID)
+	ch, err := s.requireChannelManage(ctx, channelUUID, userUUID, permissions.ManageVoiceServer)
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +633,7 @@ func (s *Service) AttachVoiceServer(ctx context.Context, channelID string, voice
 }
 
 // SetChannelSlowMode sets a channel's per-message cooldown (0 disables it) and
-// returns the refreshed channel. Only a guild admin may do this. Categories are
+// returns the refreshed channel. Requires MANAGE_CHANNELS. Categories are
 // rejected because no message is ever posted to one.
 func (s *Service) SetChannelSlowMode(ctx context.Context, channelID string, seconds int) (*Channel, error) {
 	_, userUUID, err := s.caller(ctx)
@@ -609,7 +650,7 @@ func (s *Service) SetChannelSlowMode(ctx context.Context, channelID string, seco
 		return nil, errors.BadRequest("seconds must not be negative")
 	}
 
-	ch, err := s.requireChannelAdmin(ctx, channelUUID, userUUID)
+	ch, err := s.requireChannelManage(ctx, channelUUID, userUUID, permissions.ManageChannels)
 	if err != nil {
 		return nil, err
 	}

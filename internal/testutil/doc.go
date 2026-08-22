@@ -1,6 +1,10 @@
 // Package testutil provides helpers for database-backed tests: a pool, table
-// truncation, and fixture seeders (SeedUser, SeedRoom, SeedMembership,
-// SeedDMChannel).
+// truncation, and fixture seeders (SeedUser, SeedGuild, SeedRoom, SeedMembership,
+// SeedRole, SeedEveryoneRole, SeedMemberRole, SeedDMChannel).
+//
+// SeedGuild gives every seeded guild an @everyone role, because the permission
+// resolver grants nothing at all in a guild that has none — without it, every
+// seeded member would be denied for a reason no test intended to set up.
 //
 // It connects to a real Postgres derived from test environment variables, so tests
 // that import it require a live database (Pool skips the test when Postgres is

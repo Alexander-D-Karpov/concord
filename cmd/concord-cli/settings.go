@@ -73,12 +73,10 @@ func settingsSetCmd() *cobra.Command {
 				if err := json.Unmarshal([]byte(jsonStr), &cur); err != nil {
 					return fmt.Errorf("parse --json: %w", err)
 				}
-				if cur.WhoCanInvite != "member" && cur.WhoCanInvite != "moderator" {
-					return fmt.Errorf("WhoCanInvite must be 'member' or 'moderator'")
-				}
-				// WhoCanPost and SlowModeInterval are deliberately absent: posting
-				// policy is a channel permission overwrite now, and slow mode is a
-				// per-channel column, so neither belongs in guild settings.
+				// WhoCanInvite, WhoCanPost and SlowModeInterval are deliberately
+				// absent: invite and posting policy are permissions on roles now,
+				// and slow mode is a per-channel column, so none of them belong in
+				// guild settings.
 				// Clamp negatives (the CLI bypasses the service that would do it).
 				if cur.MemberCap < 0 {
 					cur.MemberCap = 0

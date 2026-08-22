@@ -9,6 +9,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/audit"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
 	"github.com/Alexander-D-Karpov/concord/internal/guilds"
+	"github.com/Alexander-D-Karpov/concord/internal/perms"
 	"github.com/Alexander-D-Karpov/concord/internal/testutil"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -23,12 +24,16 @@ func newAuditTestService(t *testing.T) (*Service, context.Context, uuid.UUID, uu
 	pool := testutil.Pool(t)
 
 	guildsSvc := guilds.NewService(guilds.NewRepository(pool), nil, nil)
+	// The checker is required, not optional: guilds fails closed without one, so
+	// omitting it here would fail every call with "permission checker not
+	// configured" rather than exercising the audit-log authorization.
+	guildsSvc.SetPermissionChecker(perms.NewService(pool, nil))
 	auditLogger := audit.NewLogger(pool, zap.NewNop())
 	svc := NewService(guildsSvc, auditLogger)
 
 	owner := testutil.SeedUser(t, pool, "owner-"+uuid.NewString()[:8])
 	guild := testutil.SeedGuild(t, pool, owner)
-	testutil.SeedGuildMembership(t, pool, guild, owner, guilds.RoleAdmin)
+	testutil.SeedGuildMembership(t, pool, guild, owner, "admin")
 
 	ctx := interceptor.ContextWithAuth(context.Background(), owner.String(), "owner", nil)
 	return svc, ctx, guild, owner
@@ -109,7 +114,7 @@ func TestListAuditLogRequiresModerator(t *testing.T) {
 	}
 
 	plain := testutil.SeedUser(t, pool, "plain-"+uuid.NewString()[:8])
-	testutil.SeedGuildMembership(t, pool, guild, plain, guilds.RoleMember)
+	testutil.SeedGuildMembership(t, pool, guild, plain, "member")
 	plainCtx := interceptor.ContextWithAuth(context.Background(), plain.String(), "plain", nil)
 	if _, err := svc.ListAuditLog(plainCtx, guild.String(), audit.Filter{}); err == nil {
 		t.Error("expected an ordinary member's audit read to be refused")

@@ -9,6 +9,7 @@ import (
 
 	"github.com/Alexander-D-Karpov/concord/internal/common/config"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
+	"github.com/Alexander-D-Karpov/concord/internal/perms"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -189,40 +190,61 @@ func userUnlockCmd() *cobra.Command {
 }
 
 func userSetRoleCmd() *cobra.Command {
-	var room, user, role string
+	var guild, user, role string
+	var revoke bool
 	cmd := &cobra.Command{
 		Use:   "set-role",
-		Short: "Set a user's role in a room (member|moderator|admin)",
+		Short: "Grant or revoke a named guild role for a user",
+		Long: "Grants a user one of the guild's roles by name (--role), or revokes it with --revoke.\n" +
+			"Roles are first-class now: create them over the API, then reference them here.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if room == "" || user == "" || role == "" {
-				return fmt.Errorf("--room, --user, and --role are required")
+			if guild == "" || user == "" || role == "" {
+				return fmt.Errorf("--guild, --user, and --role are required")
 			}
-			if role != "member" && role != "moderator" && role != "admin" {
-				return fmt.Errorf("--role must be member, moderator, or admin")
-			}
-			roomID, err := uuid.Parse(room)
+			guildID, err := uuid.Parse(guild)
 			if err != nil {
-				return fmt.Errorf("invalid --room (want a UUID)")
+				return fmt.Errorf("invalid --guild (want a UUID)")
 			}
-			return withDB(func(ctx context.Context, _ *config.Config, pool *pgxpool.Pool, c *cache.Cache) error {
+			return withDB(func(ctx context.Context, _ *config.Config, pool *pgxpool.Pool, _ *cache.Cache) error {
 				userID, err := resolveUserID(ctx, pool, user)
 				if err != nil {
 					return err
 				}
-				ok, err := guildsRepo(pool, c).SetMemberRole(ctx, roomID, userID, role)
+
+				repo := perms.NewRepository(pool)
+				list, err := repo.ListRoles(ctx, guildID)
 				if err != nil {
 					return err
 				}
-				if !ok {
-					return fmt.Errorf("user is not a member of that room")
+				var target *perms.Role
+				for i := range list {
+					if strings.EqualFold(list[i].Name, role) {
+						target = &list[i]
+						break
+					}
 				}
-				fmt.Printf("set role of %s in room %s to %s\n", user, room, role)
+				if target == nil {
+					return fmt.Errorf("guild %s has no role named %q", guild, role)
+				}
+
+				if revoke {
+					if err := repo.RemoveMemberRole(ctx, target.ID, userID); err != nil {
+						return err
+					}
+					fmt.Printf("revoked role %q from %s in guild %s\n", target.Name, user, guild)
+					return nil
+				}
+				if err := repo.AddMemberRole(ctx, target.ID, guildID, userID, userID); err != nil {
+					return err
+				}
+				fmt.Printf("granted role %q to %s in guild %s\n", target.Name, user, guild)
 				return nil
 			})
 		},
 	}
-	cmd.Flags().StringVar(&room, "room", "", "room UUID (required)")
+	cmd.Flags().StringVar(&guild, "guild", "", "guild UUID (required)")
 	cmd.Flags().StringVar(&user, "user", "", "user handle or UUID (required)")
-	cmd.Flags().StringVar(&role, "role", "", "member|moderator|admin (required)")
+	cmd.Flags().StringVar(&role, "role", "", "role name, e.g. Moderator (required)")
+	cmd.Flags().BoolVar(&revoke, "revoke", false, "revoke the role instead of granting it")
 	return cmd
 }

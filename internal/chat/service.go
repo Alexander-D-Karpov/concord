@@ -17,6 +17,8 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/editing"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/mentions"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/slowmode"
+	"github.com/Alexander-D-Karpov/concord/internal/permissions"
+	"github.com/Alexander-D-Karpov/concord/internal/perms"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -42,10 +44,28 @@ type Service struct {
 	recorder   *editing.Recorder
 	editReader *editing.Reader
 	push       MessagePusher
+	perms      perms.Checker
 }
 
 // SetPusher installs the push notifier used to notify room members of new messages.
 func (s *Service) SetPusher(p MessagePusher) { s.push = p }
+
+// SetPermissionChecker installs the permission checker used to authorize sending
+// and moderating messages. The composition root must call it.
+func (s *Service) SetPermissionChecker(c perms.Checker) { s.perms = c }
+
+// checker returns the installed permission checker, or an error if there is none.
+//
+// Like every other service in this system it fails closed: an unwired checker
+// refuses sends rather than allowing them. A chat service that let anyone post
+// anywhere because a constructor line was missing would look perfectly healthy
+// from the outside.
+func (s *Service) checker() (perms.Checker, error) {
+	if s.perms == nil {
+		return nil, errors.Internal("permission checker not configured", nil)
+	}
+	return s.perms, nil
+}
 
 // NewService assembles the room-messaging Service from its collaborators. A nil
 // aside disables caching; a nil slowmode, mentions, hub, or editReader disables
@@ -139,9 +159,16 @@ func (s *Service) isMember(ctx context.Context, roomID, userID uuid.UUID) (bool,
 }
 
 // SendMessage validates and persists a new room message, then fans out events.
-// It requires an authenticated caller who is a room member, enforces the content
-// and attachment size limits, and applies slow mode via slowmode.CheckAndStamp
-// (returning BadRequest with the remaining wait when the user is rate-limited).
+//
+// Authorization is a single permission resolution against the channel: the caller
+// must hold SEND_MESSAGES there, and the same resolved bits decide the slow-mode
+// exemption. One resolution, not two, because two could disagree — and because the
+// resolver already clears SEND_MESSAGES when VIEW_CHANNEL is missing, so this one
+// check also covers "cannot post in a channel you cannot see".
+//
+// It enforces the content and attachment size limits, and applies slow mode via
+// slowmode.CheckAndStamp (returning BadRequest with the remaining wait when the
+// user is rate-limited).
 // After insert it resolves mentions (parsing content plus the caller's hints),
 // persists mention rows, bumps the parent reply count for replies, then
 // asynchronously broadcasts MessageCreated to the room and per-user mention
@@ -169,31 +196,26 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 		return nil, errors.BadRequest("invalid user id")
 	}
 
-	ok, err := s.isMember(ctx, roomUUID, authorUUID)
-	if err != nil {
-		return nil, errors.Internal("membership check failed", err)
-	}
-	if !ok {
-		return nil, errors.Forbidden("not a room member")
-	}
-
-	// Settings are guild-scoped, so resolve the channel's guild first. Both the
-	// word filter and slow mode read from here.
-	//
-	// The old who_can_post gate is deliberately gone: it was dropped with
-	// room_settings and is expressed as a SEND_MESSAGES channel overwrite by the
-	// permission system, so reinstating a role check here would fight that.
-	settings, err := s.guildSettingsForChannel(ctx, roomUUID)
+	pc, err := s.checker()
 	if err != nil {
 		return nil, err
 	}
 
-	// The author's role is still needed for the slow-mode exemption below.
-	role := "member"
-	if member, err := s.channels.GetMember(ctx, roomUUID, authorUUID); err == nil && member != nil {
-		role = member.Role
-	} else if err != nil && !errors.IsNotFound(err) {
-		return nil, errors.Internal("failed to get member", err)
+	// One resolution answers both questions below: may they post here, and are
+	// they exempt from this channel's cooldown.
+	authorPerms, err := pc.Channel(ctx, roomUUID, authorUUID)
+	if err != nil {
+		return nil, err
+	}
+	if !authorPerms.Has(permissions.SendMessages) {
+		return nil, errors.Forbidden("missing permission: SEND_MESSAGES")
+	}
+
+	// Settings are guild-scoped, so resolve the channel's guild first. The word
+	// filter reads from here.
+	settings, err := s.guildSettingsForChannel(ctx, roomUUID)
+	if err != nil {
+		return nil, err
 	}
 
 	// Mask any configured filter words before the message is persisted or parsed.
@@ -202,7 +224,7 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 	}
 
 	if s.slowmode != nil {
-		if remaining, err := s.slowmode.CheckAndStamp(ctx, roomUUID, authorUUID, role); err != nil {
+		if remaining, err := s.slowmode.CheckAndStamp(ctx, roomUUID, authorUUID, authorPerms); err != nil {
 			return nil, errors.Internal("slowmode check failed", err)
 		} else if remaining > 0 {
 			return nil, errors.BadRequest(fmt.Sprintf("slow mode: wait %d seconds", remaining))
@@ -374,6 +396,10 @@ func (s *Service) GetMessage(ctx context.Context, roomID string, messageID int64
 // (Forbidden otherwise), and the message must belong to roomID (NotFound
 // otherwise). On success it invalidates the message cache and asynchronously
 // broadcasts MessageEdited to the room.
+//
+// There is no permission that overrides authorship here, and MANAGE_MESSAGES
+// deliberately does not grant one: moderation removes a message (see
+// DeleteMessage), it does not rewrite it.
 func (s *Service) EditMessage(ctx context.Context, roomID string, messageID int64, content string) (*Message, error) {
 	userID := interceptor.GetUserID(ctx)
 	if userID == "" {
@@ -432,9 +458,15 @@ func (s *Service) EditMessage(ctx context.Context, roomID string, messageID int6
 	return msg, nil
 }
 
-// DeleteMessage soft-deletes a message. Only the author may delete it and it
-// must belong to roomID; on success it invalidates the cache and asynchronously
-// broadcasts MessageDeleted to the room.
+// DeleteMessage soft-deletes a message. The author may always delete their own;
+// anyone else needs MANAGE_MESSAGES in the channel. The message must belong to
+// roomID. On success it invalidates the cache and asynchronously broadcasts
+// MessageDeleted to the room.
+//
+// Note the asymmetry with EditMessage, which stays author-only however much
+// authority the caller holds. A moderator may take a message down — that is
+// visible, and the audit trail and edit history both survive it — but must never
+// be able to put different words in someone else's mouth.
 func (s *Service) DeleteMessage(ctx context.Context, roomID string, messageID int64) error {
 	userID := interceptor.GetUserID(ctx)
 	if userID == "" {
@@ -451,7 +483,17 @@ func (s *Service) DeleteMessage(ctx context.Context, roomID string, messageID in
 	}
 
 	if msg.AuthorID.String() != userID {
-		return errors.Forbidden("can only delete own messages")
+		userUUID, err := uuid.Parse(userID)
+		if err != nil {
+			return errors.BadRequest("invalid user id")
+		}
+		pc, err := s.checker()
+		if err != nil {
+			return err
+		}
+		if err := pc.RequireChannel(ctx, msg.RoomID, userUUID, permissions.ManageMessages); err != nil {
+			return err
+		}
 	}
 
 	if err := s.repo.SoftDelete(ctx, messageID); err != nil {

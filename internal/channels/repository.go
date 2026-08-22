@@ -66,16 +66,23 @@ func (c *Channel) IsVoice() bool {
 	return c.Type == TypeVoice
 }
 
-// Member is a user's visibility of a channel, as resolved by the channel_members
-// view: guild membership filtered down to the channels that user may see. Role is
-// one of "member"/"moderator"/"admin"; Nickname and AvatarURL are the per-guild
-// overrides and are nil when unset; Status and LastReadMessageID are joined in
-// from the users and room_read_status tables.
+// Member is a user's presence in the guild that owns a channel, as reported by
+// the channel_members view.
+//
+// It carries no authority. The view answers only "is this user in the guild that
+// owns this channel" — migration 028 rebuilt it without the role column and
+// deliberately did not teach it about VIEW_CHANNEL denials, because that rule is
+// owned by internal/permissions and a second SQL implementation of it would drift.
+// Whether a member may actually see or act in a channel is a question for the
+// permission checker, never for a row of this type.
+//
+// Nickname and AvatarURL are the per-guild overrides and are nil when unset;
+// Status and LastReadMessageID are joined in from the users and room_read_status
+// tables.
 type Member struct {
 	ChannelID         uuid.UUID
 	GuildID           uuid.UUID
 	UserID            uuid.UUID
-	Role              string
 	Nickname          *string
 	AvatarURL         *string
 	Status            string
@@ -510,7 +517,7 @@ func (r *Repository) IsMember(ctx context.Context, channelID, userID uuid.UUID) 
 // the channel id room_id, because the child tables it has to line up with
 // (messages, room_read_status) still spell it that way.
 const memberColumns = `
-	cm.room_id, cm.guild_id, cm.user_id, cm.role, cm.nickname, cm.avatar_url,
+	cm.room_id, cm.guild_id, cm.user_id, cm.nickname, cm.avatar_url,
 	COALESCE(u.status, 'offline'), cm.joined_at, COALESCE(rs.last_read_message_id, 0)`
 
 // memberFrom is the shared FROM/JOIN clause for membership reads: the view for
@@ -527,7 +534,6 @@ func scanMember(s rowScanner) (*Member, error) {
 		&m.ChannelID,
 		&m.GuildID,
 		&m.UserID,
-		&m.Role,
 		&m.Nickname,
 		&m.AvatarURL,
 		&m.Status,
@@ -582,52 +588,6 @@ func (r *Repository) ListMembers(ctx context.Context, channelID uuid.UUID) ([]*M
 	}
 
 	return members, rows.Err()
-}
-
-// RoleFor returns the caller's role within a guild, as seen through the
-// channel_members view.
-//
-// The view is per-channel, so this reads the role off any channel of the guild
-// the user can see. That is exact today (T1 has no per-channel roles) and stays
-// safe under T2: a user denied every channel of a guild has no row here and is
-// treated as a non-member.
-//
-// It returns NotFound when the user has no visible channel in the guild — which
-// includes the bootstrap case of a guild whose channels have all been deleted.
-// Service.guildRole layers the guild-owner fallback on top for that case.
-func (r *Repository) RoleFor(ctx context.Context, guildID, userID uuid.UUID) (string, error) {
-	query := `
-		SELECT role FROM channel_members
-		WHERE guild_id = $1 AND user_id = $2
-		LIMIT 1
-	`
-
-	var role string
-	err := r.pool.QueryRow(ctx, query, guildID, userID).Scan(&role)
-	if err == pgx.ErrNoRows {
-		return "", errors.NotFound("not a member of this guild")
-	}
-	if err != nil {
-		return "", err
-	}
-
-	return role, nil
-}
-
-// IsGuildOwner reports whether userID owns guildID.
-//
-// This is a guild-level question, not a channel-level one, so it deliberately
-// does not go through channel_members — the view cannot answer it for a guild
-// with no channels, which is exactly the case it exists to cover.
-func (r *Repository) IsGuildOwner(ctx context.Context, guildID, userID uuid.UUID) (bool, error) {
-	query := `SELECT EXISTS(SELECT 1 FROM guilds WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL)`
-
-	var owner bool
-	if err := r.pool.QueryRow(ctx, query, guildID, userID).Scan(&owner); err != nil {
-		return false, err
-	}
-
-	return owner, nil
 }
 
 // Reorder applies a batch of moves to a guild's channels in a single transaction.

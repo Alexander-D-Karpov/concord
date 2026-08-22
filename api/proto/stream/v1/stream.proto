@@ -141,10 +141,38 @@ message ChannelReordered {
   repeated concord.common.v1.Channel channels = 2;
 }
 
-message RoleChanged {
+// MemberRolesUpdated replaces RoleChanged: a member holds a set of roles now, so
+// the event carries the resulting set rather than a single new value.
+message MemberRolesUpdated {
   string guild_id = 1;
   string user_id = 2;
-  concord.common.v1.Role new_role = 3;
+  repeated string role_ids = 3;
+}
+
+message RoleCreated {
+  concord.common.v1.GuildRole role = 1;
+}
+
+message RoleUpdated {
+  concord.common.v1.GuildRole role = 1;
+}
+
+message RoleDeleted {
+  string guild_id = 1;
+  string role_id = 2;
+}
+
+// RoleReordered carries the guild's full ordered role list after a batch move,
+// for the same reason ChannelReordered does.
+message RoleReordered {
+  string guild_id = 1;
+  repeated concord.common.v1.GuildRole roles = 2;
+}
+
+message ChannelOverwriteUpdated {
+  string channel_id = 1;
+  concord.common.v1.ChannelOverwrite overwrite = 2;  // unset means deleted
+  string target_id = 3;
 }
 
 message UserStatusChanged {
@@ -317,7 +345,12 @@ message ServerEvent {
     DMMessageDeleted dm_message_deleted = 27;
     VoiceStateChanged voice_state_changed = 30;
     ChannelUpdated channel_updated = 40;
-    RoleChanged role_changed = 41;
+    MemberRolesUpdated member_roles_updated = 41;
+    RoleCreated role_created = 100;
+    RoleUpdated role_updated = 101;
+    RoleDeleted role_deleted = 102;
+    RoleReordered role_reordered = 103;
+    ChannelOverwriteUpdated channel_overwrite_updated = 104;
     ChannelDeleted channel_deleted = 42;
     InviteReceived invite_received = 43;
     GuildCreated guild_created = 44;

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
+	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -85,14 +86,22 @@ func (s *Service) Set(ctx context.Context, roomID uuid.UUID, interval int32) err
 // CheckAndStamp enforces slow mode for a single send: it returns remaining > 0 (in
 // seconds) if the user is still cooling down and must be blocked, or 0 if the send
 // is allowed. When allowed, it records the send time as a side effect, so calling
-// it more than once per message double-stamps and starts an extra cooldown. Admins
-// and moderators (exemptRole) always return 0, as do rooms with slow mode off or a
-// nil cache.
-func (s *Service) CheckAndStamp(ctx context.Context, roomID, userID uuid.UUID, exemptRole string) (remaining int64, err error) {
-	if exemptRole == "admin" || exemptRole == "moderator" {
+// it more than once per message double-stamps and starts an extra cooldown.
+//
+// perms are the caller's already-resolved effective permissions *in this channel*;
+// holding BypassSlowMode exempts them. The bits are passed in rather than resolved
+// here so that one send costs one permission resolution: the caller has to check
+// SendMessages anyway, and asking twice would double the cost and open a window in
+// which the two answers disagree.
+//
+// It also returns 0 for a channel with slow mode off, and for a Service built
+// without a cache — the last-sent timestamps have no other home, so a nil cache
+// disables enforcement outright.
+func (s *Service) CheckAndStamp(ctx context.Context, channelID, userID uuid.UUID, perms permissions.Bits) (remaining int64, err error) {
+	if perms.Has(permissions.BypassSlowMode) {
 		return 0, nil
 	}
-	interval, err := s.Get(ctx, roomID)
+	interval, err := s.Get(ctx, channelID)
 	if err != nil {
 		return 0, err
 	}
@@ -102,7 +111,7 @@ func (s *Service) CheckAndStamp(ctx context.Context, roomID, userID uuid.UUID, e
 	if s.cache == nil {
 		return 0, nil
 	}
-	key := lastSentKey(roomID, userID)
+	key := lastSentKey(channelID, userID)
 	var lastSent int64
 	if err := s.cache.Get(ctx, key, &lastSent); err == nil {
 		rem := int64(interval) - (time.Now().Unix() - lastSent)

@@ -7,6 +7,7 @@ import (
 
 	"github.com/Alexander-D-Karpov/concord/internal/audit"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
+	"github.com/Alexander-D-Karpov/concord/internal/perms"
 	"github.com/Alexander-D-Karpov/concord/internal/testutil"
 	"github.com/google/uuid"
 )
@@ -32,8 +33,13 @@ func (r *recordingAuditLogger) find(action string) *audit.Event {
 	return nil
 }
 
-// newAuditTestService builds a guilds Service with a recording audit sink, plus a
-// guild whose owner is an admin member and a plain member to act on.
+// newAuditTestService builds a guilds Service with a recording audit sink and a
+// live permission checker, plus a guild whose owner is a member and a plain member
+// to act on.
+//
+// The owner needs no role: the resolver grants the guild owner every permission
+// and ranks them above every role position, which is exactly the authority every
+// moderation call below requires.
 func newAuditTestService(t *testing.T) (*Service, *recordingAuditLogger, context.Context, uuid.UUID, uuid.UUID) {
 	t.Helper()
 	pool := testutil.Pool(t)
@@ -41,12 +47,15 @@ func newAuditTestService(t *testing.T) (*Service, *recordingAuditLogger, context
 	svc := NewService(NewRepository(pool), nil, nil)
 	rec := &recordingAuditLogger{}
 	svc.SetAuditLogger(rec)
+	// A nil cache is a supported perms.Service configuration: every call resolves
+	// straight from Postgres, which is what a test wants anyway.
+	svc.SetPermissionChecker(perms.NewService(pool, nil))
 
 	owner := testutil.SeedUser(t, pool, "owner-"+uuid.NewString()[:8])
 	target := testutil.SeedUser(t, pool, "target-"+uuid.NewString()[:8])
 	guild := testutil.SeedGuild(t, pool, owner)
-	testutil.SeedGuildMembership(t, pool, guild, owner, RoleAdmin)
-	testutil.SeedGuildMembership(t, pool, guild, target, RoleMember)
+	testutil.SeedGuildMembership(t, pool, guild, owner, "member")
+	testutil.SeedGuildMembership(t, pool, guild, target, "member")
 
 	ctx := interceptor.ContextWithAuth(context.Background(), owner.String(), "owner", nil)
 	return svc, rec, ctx, guild, target
@@ -59,9 +68,6 @@ func TestModerationWritesAuditRecords(t *testing.T) {
 
 	if _, err := svc.TimeoutMember(ctx, guild.String(), target.String(), time.Minute, "cool off"); err != nil {
 		t.Fatalf("TimeoutMember: %v", err)
-	}
-	if _, err := svc.SetMemberRole(ctx, guild.String(), target.String(), RoleModerator); err != nil {
-		t.Fatalf("SetMemberRole: %v", err)
 	}
 	if err := svc.VoiceMuteMember(ctx, guild.String(), target.String()); err != nil {
 		t.Fatalf("VoiceMuteMember: %v", err)
@@ -77,7 +83,7 @@ func TestModerationWritesAuditRecords(t *testing.T) {
 	}
 
 	for _, action := range []string{
-		AuditMemberTimeout, AuditMemberRoleUpdate, AuditMemberVoiceMute,
+		AuditMemberTimeout, AuditMemberVoiceMute,
 		AuditMemberVoiceUnmute, AuditMemberBan, AuditMemberUnban,
 	} {
 		e := rec.find(action)
@@ -137,15 +143,37 @@ func TestBanRecordsReasonAndDuration(t *testing.T) {
 func TestNilAuditLoggerIsSafe(t *testing.T) {
 	pool := testutil.Pool(t)
 	svc := NewService(NewRepository(pool), nil, nil)
+	svc.SetPermissionChecker(perms.NewService(pool, nil))
 
 	owner := testutil.SeedUser(t, pool, "owner-"+uuid.NewString()[:8])
 	target := testutil.SeedUser(t, pool, "target-"+uuid.NewString()[:8])
 	guild := testutil.SeedGuild(t, pool, owner)
-	testutil.SeedGuildMembership(t, pool, guild, owner, RoleAdmin)
-	testutil.SeedGuildMembership(t, pool, guild, target, RoleMember)
+	testutil.SeedGuildMembership(t, pool, guild, owner, "member")
+	testutil.SeedGuildMembership(t, pool, guild, target, "member")
 
 	ctx := interceptor.ContextWithAuth(context.Background(), owner.String(), "owner", nil)
 	if err := svc.KickMember(ctx, guild.String(), target.String(), "no logger"); err != nil {
 		t.Fatalf("KickMember with no audit logger: %v", err)
+	}
+}
+
+// TestNilPermissionCheckerDenies is the fail-closed guarantee: a Service whose
+// checker was never installed must refuse moderation rather than perform it. The
+// caller here is the guild OWNER, who outranks everyone and would sail through
+// every check were one actually running — so a pass would mean no check ran at
+// all.
+func TestNilPermissionCheckerDenies(t *testing.T) {
+	pool := testutil.Pool(t)
+	svc := NewService(NewRepository(pool), nil, nil)
+
+	owner := testutil.SeedUser(t, pool, "owner-"+uuid.NewString()[:8])
+	target := testutil.SeedUser(t, pool, "target-"+uuid.NewString()[:8])
+	guild := testutil.SeedGuild(t, pool, owner)
+	testutil.SeedGuildMembership(t, pool, guild, owner, "member")
+	testutil.SeedGuildMembership(t, pool, guild, target, "member")
+
+	ctx := interceptor.ContextWithAuth(context.Background(), owner.String(), "owner", nil)
+	if err := svc.KickMember(ctx, guild.String(), target.String(), "unwired"); err == nil {
+		t.Fatal("expected KickMember to fail closed with no permission checker installed")
 	}
 }

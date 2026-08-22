@@ -47,6 +47,7 @@ import (
 	invitesv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/invites/v1"
 	pushv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/push/v1"
 	registryv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/registry/v1"
+	rolesv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/roles/v1"
 	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
 	usersv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/users/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/admin"
@@ -71,10 +72,12 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/invites"
 	"github.com/Alexander-D-Karpov/concord/internal/middleware"
 	"github.com/Alexander-D-Karpov/concord/internal/observability"
+	"github.com/Alexander-D-Karpov/concord/internal/perms"
 	"github.com/Alexander-D-Karpov/concord/internal/push"
 	"github.com/Alexander-D-Karpov/concord/internal/ratelimit"
 	"github.com/Alexander-D-Karpov/concord/internal/registry"
 	"github.com/Alexander-D-Karpov/concord/internal/retention"
+	"github.com/Alexander-D-Karpov/concord/internal/roles"
 	"github.com/Alexander-D-Karpov/concord/internal/social/friends"
 	"github.com/Alexander-D-Karpov/concord/internal/storage"
 	"github.com/Alexander-D-Karpov/concord/internal/stream"
@@ -254,9 +257,18 @@ func run() error {
 		guildsRepo = guilds.NewRepositoryWithCache(database.Pool, cacheClient)
 		channelsRepo = channels.NewRepositoryWithCache(database.Pool, cacheClient)
 	}
+	// The permission checker is shared by every service that gates on authority.
+	// Each fails CLOSED when it is missing, so a forgotten wiring line is a loud
+	// outage rather than a silent authorization bypass.
+	permsService := perms.NewService(database.Pool, cacheClient)
+	rolesService := roles.NewService(database.Pool, permsService, eventsHub)
+	rolesHandler := roles.NewHandler(rolesService)
+
 	guildsService := guilds.NewService(guildsRepo, eventsHub, aside)
+	guildsService.SetPermissionChecker(permsService)
 	guildsHandler := guilds.NewHandler(guildsService)
 	channelsService := channels.NewService(channelsRepo, eventsHub, aside)
+	channelsService.SetPermissionChecker(permsService)
 	channelsHandler := channels.NewHandler(channelsService)
 
 	readTrackingRepo := readtracking.NewRepository(database.Pool)
@@ -267,6 +279,7 @@ func run() error {
 
 	messagesRepo := chat.NewRepository(database.Pool, snowflakeGen)
 	chatService := chat.NewService(messagesRepo, channelsRepo, guildsRepo, eventsHub, aside, slowmodeSvc, mentionParser, editRecorder, editReader)
+	chatService.SetPermissionChecker(permsService)
 	chatHandler := chat.NewHandler(chatService, storageService, readTrackingSvc, typingSvc)
 
 	invitesRepo := invites.NewRepository(database.Pool)
@@ -274,7 +287,7 @@ func run() error {
 	// guilds and invites need each other: an invite must consult guild permissions
 	// and complete a join, while guilds has no join RPC of its own. The adapter
 	// breaks the import cycle by living here, in the composition root.
-	invitesService.SetGuildGateway(newGuildGateway(guildsService, guildsRepo))
+	invitesService.SetGuildGateway(newGuildGateway(guildsService, guildsRepo, permsService))
 	invitesHandler := invites.NewHandler(invitesService)
 
 	streamHandler := stream.NewHandler(eventsHub, presenceManager)
@@ -429,6 +442,7 @@ func run() error {
 	channelsv1.RegisterChannelsServiceServer(grpcServer, channelsHandler)
 	chatv1.RegisterChatServiceServer(grpcServer, chatHandler)
 	invitesv1.RegisterInvitesServiceServer(grpcServer, invitesHandler)
+	rolesv1.RegisterRolesServiceServer(grpcServer, rolesHandler)
 	streamv1.RegisterStreamServiceServer(grpcServer, streamHandler)
 	callv1.RegisterCallServiceServer(grpcServer, callHandler)
 	registryv1.RegisterRegistryServiceServer(grpcServer, registryHandler)

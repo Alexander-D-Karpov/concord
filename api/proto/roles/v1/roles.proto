@@ -1,0 +1,123 @@
+syntax = "proto3";
+
+package concord.roles.v1;
+
+option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/roles/v1;rolesv1";
+
+import "google/api/annotations.proto";
+import "google/protobuf/wrappers.proto";
+import "common/v1/types.proto";
+
+message ListRolesRequest { string guild_id = 1; }
+message ListRolesResponse { repeated concord.common.v1.GuildRole roles = 1; }
+
+message CreateRoleRequest {
+  string guild_id = 1;
+  string name = 2;
+  int32 color = 3;
+  string permissions = 4;   // decimal int64 as string
+  bool hoist = 5;
+  bool mentionable = 6;
+  int32 position = 7;       // must be below the caller's own rank
+}
+
+message UpdateRoleRequest {
+  string guild_id = 1;
+  string role_id = 2;
+  google.protobuf.StringValue name = 3;
+  google.protobuf.Int32Value color = 4;
+  google.protobuf.StringValue permissions = 5;
+  google.protobuf.BoolValue hoist = 6;
+  google.protobuf.BoolValue mentionable = 7;
+}
+
+message DeleteRoleRequest {
+  string guild_id = 1;
+  string role_id = 2;
+}
+
+// ReorderRolesRequest carries the guild's FULL ordered role id list, lowest
+// position first. A single-role move cannot be expressed: positions are unique
+// per guild, so any swap transiently collides. The whole ordering is rewritten in
+// one transaction with the uniqueness constraint deferred to commit.
+message ReorderRolesRequest {
+  string guild_id = 1;
+  repeated string role_ids = 2;
+}
+
+message AddMemberRoleRequest {
+  string guild_id = 1;
+  string user_id = 2;
+  string role_id = 3;
+}
+
+message RemoveMemberRoleRequest {
+  string guild_id = 1;
+  string user_id = 2;
+  string role_id = 3;
+}
+
+message ListChannelOverwritesRequest { string channel_id = 1; }
+message ListChannelOverwritesResponse { repeated concord.common.v1.ChannelOverwrite overwrites = 1; }
+
+message SetChannelOverwriteRequest {
+  string channel_id = 1;
+  string target_id = 2;
+  string target_type = 3;   // "role" | "member"
+  string allow = 4;
+  string deny = 5;
+}
+
+message DeleteChannelOverwriteRequest {
+  string channel_id = 1;
+  string target_id = 2;
+  string target_type = 3;
+}
+
+// PermissionDefinition describes one bit so an admin UI never hardcodes the
+// catalog and cannot drift from the server's allocation.
+message PermissionDefinition {
+  string bit = 1;           // decimal int64 as string, exactly one bit set
+  string name = 2;          // stable wire name, e.g. "VIEW_CHANNEL"
+  string group = 3;         // general|text|voice|video|moderation|tasks|calendar
+}
+message ListPermissionDefinitionsRequest {}
+message ListPermissionDefinitionsResponse { repeated PermissionDefinition permissions = 1; }
+
+message EmptyResponse {}
+
+service RolesService {
+  rpc ListRoles(ListRolesRequest) returns (ListRolesResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/roles" };
+  }
+  rpc CreateRole(CreateRoleRequest) returns (concord.common.v1.GuildRole) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/roles" body: "*" };
+  }
+  rpc UpdateRole(UpdateRoleRequest) returns (concord.common.v1.GuildRole) {
+    option (google.api.http) = { patch: "/v1/guilds/{guild_id}/roles/{role_id}" body: "*" };
+  }
+  rpc DeleteRole(DeleteRoleRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/guilds/{guild_id}/roles/{role_id}" };
+  }
+  rpc ReorderRoles(ReorderRolesRequest) returns (ListRolesResponse) {
+    option (google.api.http) = { patch: "/v1/guilds/{guild_id}/roles" body: "*" };
+  }
+  rpc AddMemberRole(AddMemberRoleRequest) returns (concord.common.v1.GuildMember) {
+    option (google.api.http) = { put: "/v1/guilds/{guild_id}/members/{user_id}/roles/{role_id}" body: "*" };
+  }
+  rpc RemoveMemberRole(RemoveMemberRoleRequest) returns (concord.common.v1.GuildMember) {
+    option (google.api.http) = { delete: "/v1/guilds/{guild_id}/members/{user_id}/roles/{role_id}" };
+  }
+  rpc ListChannelOverwrites(ListChannelOverwritesRequest) returns (ListChannelOverwritesResponse) {
+    option (google.api.http) = { get: "/v1/channels/{channel_id}/permissions" };
+  }
+  rpc SetChannelOverwrite(SetChannelOverwriteRequest) returns (concord.common.v1.ChannelOverwrite) {
+    option (google.api.http) = { put: "/v1/channels/{channel_id}/permissions/{target_id}" body: "*" };
+  }
+  rpc DeleteChannelOverwrite(DeleteChannelOverwriteRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/channels/{channel_id}/permissions/{target_id}" };
+  }
+  rpc ListPermissionDefinitions(ListPermissionDefinitionsRequest) returns (ListPermissionDefinitionsResponse) {
+    option (google.api.http) = { get: "/v1/permissions" };
+  }
+}

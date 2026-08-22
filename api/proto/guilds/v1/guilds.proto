@@ -98,12 +98,6 @@ message KickMemberRequest {
   string reason = 3;
 }
 
-message SetMemberRoleRequest {
-  string guild_id = 1;
-  string user_id = 2;
-  concord.common.v1.Role role = 3;
-}
-
 message SetOwnNicknameRequest {
   string guild_id = 1;
   string nickname = 2;
@@ -157,7 +151,10 @@ message VoiceUnmuteMemberRequest {
 }
 
 message GuildSettings {
-  string who_can_invite = 1;
+  // who_can_invite is gone: it is the CREATE_INVITE permission on @everyone now.
+  reserved 1;
+  reserved "who_can_invite";
+
   bool require_approval = 2;
   int32 member_cap = 3;
   int32 retention_days = 4;
@@ -215,9 +212,6 @@ service GuildsService {
   }
   rpc KickMember(KickMemberRequest) returns (EmptyResponse) {
     option (google.api.http) = { delete: "/v1/guilds/{guild_id}/members/{user_id}" };
-  }
-  rpc SetMemberRole(SetMemberRoleRequest) returns (concord.common.v1.GuildMember) {
-    option (google.api.http) = { put: "/v1/guilds/{guild_id}/members/{user_id}/role" body: "*" };
   }
   rpc SetOwnNickname(SetOwnNicknameRequest) returns (concord.common.v1.GuildMember) {
     option (google.api.http) = { put: "/v1/guilds/{guild_id}/members/@me/nickname" body: "*" };

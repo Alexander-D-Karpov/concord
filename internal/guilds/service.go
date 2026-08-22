@@ -5,25 +5,15 @@ import (
 	"fmt"
 	"time"
 
-	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
 	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
 	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
 	"github.com/Alexander-D-Karpov/concord/internal/events"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
+	"github.com/Alexander-D-Karpov/concord/internal/permissions"
+	"github.com/Alexander-D-Karpov/concord/internal/perms"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/timestamppb"
-)
-
-// The three values guild_members.legacy_role may take. They are the only
-// authorization signal in this phase; a later permission system replaces them.
-const (
-	// RoleMember is an ordinary member with no moderation powers.
-	RoleMember = "member"
-	// RoleModerator may kick, ban, time out, and voice-mute members below them.
-	RoleModerator = "moderator"
-	// RoleAdmin may additionally edit the guild, its settings, and member roles.
-	RoleAdmin = "admin"
 )
 
 // Service holds the guild business logic: guild CRUD and discovery, member
@@ -33,24 +23,68 @@ const (
 // cache may be nil, disabling the per-user guild-list cache; hub may be nil,
 // disabling event fan-out; audit may be nil, disabling the moderation audit
 // trail (see SetAuditLogger).
+//
+// perms is the one dependency that is NOT optional: with no checker installed
+// every permission-gated method is refused. See SetPermissionChecker.
 type Service struct {
 	repo  *Repository
 	hub   *events.Hub
 	cache *cache.AsidePattern
 	audit AuditLogger
 	voice VoiceEvictor
+	perms perms.Checker
 }
 
 // NewService assembles the guilds Service; a nil aside disables list caching and
 // a nil hub disables event emission. The audit sink is installed separately with
 // SetAuditLogger, so that a caller who only needs the domain logic — a test, a
 // migration tool — need not construct one.
+//
+// The permission checker is installed the same way, with SetPermissionChecker,
+// and until it is the service denies every permission-gated call.
 func NewService(repo *Repository, hub *events.Hub, aside *cache.AsidePattern) *Service {
 	return &Service{
 		repo:  repo,
 		hub:   hub,
 		cache: aside,
 	}
+}
+
+// SetPermissionChecker installs the permission checker every authorization
+// decision in this package runs through. The composition root must call it.
+//
+// It is a setter rather than a constructor argument because the checker and this
+// service are wired at different points, but the consequence of forgetting is
+// deliberately harsh: see checker.
+func (s *Service) SetPermissionChecker(c perms.Checker) { s.perms = c }
+
+// checker returns the installed permission checker, or an error if there is none.
+//
+// An unwired checker denies everything. The alternative — treating "no checker" as
+// "no restrictions" — turns a wiring mistake in the composition root into a total,
+// silent authorization bypass, which is the worst failure this package can have. A
+// guild that refuses to be administered is a visible, reported outage; a guild
+// anyone can delete is not.
+func (s *Service) checker() (perms.Checker, error) {
+	if s.perms == nil {
+		return nil, errors.Internal("permission checker not configured", nil)
+	}
+	return s.perms, nil
+}
+
+// bumpEpoch invalidates every cached permission decision for a guild.
+//
+// It must be called after a committed write that can change somebody's effective
+// permissions — a join, a departure, a kick, a ban, an ownership transfer, a guild
+// delete — because the checker caches its answers for up to 30 seconds and would
+// otherwise keep honoring authority the member no longer has. Bumping before the
+// commit would be worse than not bumping: a concurrent reader could repopulate the
+// new epoch from the pre-commit rows.
+func (s *Service) bumpEpoch(ctx context.Context, guildID uuid.UUID) {
+	if s.perms == nil {
+		return
+	}
+	s.perms.BumpEpoch(ctx, guildID)
 }
 
 // Preview is the public, unauthenticated view of a guild: the subset of fields
@@ -119,24 +153,6 @@ func parseUserID(userID string) (uuid.UUID, error) {
 	return id, nil
 }
 
-// rank orders the authorization levels used in this phase. The owner is pinned
-// above every role — including admin — so that no one but the owner can act on
-// the owner, which is what keeps guilds.owner_id pointing at a live, un-kickable
-// member.
-func rank(g *Guild, m *Member) int {
-	if m.UserID == g.OwnerID {
-		return 3
-	}
-	switch m.Role {
-	case RoleAdmin:
-		return 2
-	case RoleModerator:
-		return 1
-	default:
-		return 0
-	}
-}
-
 // callerCtx is the resolved authorization state of one request: the guild and the
 // caller's membership in it.
 type callerCtx struct {
@@ -174,41 +190,63 @@ func (s *Service) resolve(ctx context.Context, guildID string) (*callerCtx, erro
 	return &callerCtx{guild: guild, member: member}, nil
 }
 
-// requireAdmin resolves the request and rejects callers below admin. The owner
-// always passes, even if their legacy_role somehow says otherwise.
-func (s *Service) requireAdmin(ctx context.Context, guildID, action string) (*callerCtx, error) {
+// requirePerm resolves the request and rejects callers who lack p guild-wide. The
+// Forbidden error names the missing bits, which is the checker's doing — "you
+// cannot do that" leaves an operator guessing which half of a compound
+// requirement failed.
+func (s *Service) requirePerm(ctx context.Context, guildID string, p permissions.Bits) (*callerCtx, error) {
 	cc, err := s.resolve(ctx, guildID)
 	if err != nil {
 		return nil, err
 	}
-	if rank(cc.guild, cc.member) < 2 {
-		return nil, errors.Forbidden("only admins can " + action)
+
+	pc, err := s.checker()
+	if err != nil {
+		return nil, err
 	}
+	if err := pc.RequireGuild(ctx, cc.guild.ID, cc.member.UserID, p); err != nil {
+		return nil, err
+	}
+
 	return cc, nil
 }
 
-// requireModerator resolves the request and rejects callers below moderator.
-func (s *Service) requireModerator(ctx context.Context, guildID, action string) (*callerCtx, error) {
+// requireOwner resolves the request and rejects everyone but the guild owner.
+//
+// Deleting a guild and giving it away are deliberately NOT permissions. There is
+// no bit that can be granted for them, not even to an administrator, because both
+// are irreversible from the point of view of every other member and the owner is
+// the only person with standing to make them.
+func (s *Service) requireOwner(ctx context.Context, guildID, action string) (*callerCtx, error) {
 	cc, err := s.resolve(ctx, guildID)
 	if err != nil {
 		return nil, err
 	}
-	if rank(cc.guild, cc.member) < 1 {
-		return nil, errors.Forbidden("only moderators can " + action)
+	if cc.member.UserID != cc.guild.OwnerID {
+		return nil, errors.Forbidden("only the guild owner can " + action)
 	}
 	return cc, nil
 }
 
 // requireTarget resolves a moderation request against a target user: the caller
-// must be at least a moderator, the target must be a member, and the caller must
-// outrank the target strictly.
+// must hold p guild-wide, the target must be a member, the target must not be the
+// owner, and the caller must outrank the target strictly.
 //
-// Strict inequality is the point. It stops a moderator from kicking an admin or
-// the owner, stops an admin from banning a fellow admin (only the owner can), and
-// stops anyone from acting on themselves — for which Leave, not Kick, is the
-// right verb.
-func (s *Service) requireTarget(ctx context.Context, guildID, userID, action string) (*callerCtx, *Member, error) {
-	cc, err := s.requireModerator(ctx, guildID, action)
+// The hierarchy check is separate from the permission check on purpose. Holding
+// KickMembers says the member may kick; it does not say whom. Strict inequality
+// then stops a moderator acting on a peer or a superior, and stops anyone acting
+// on themselves — for which Leave, not Kick, is the right verb. Positions come
+// from Checker.TopRolePosition, which reports the owner as math.MaxInt32; the
+// explicit owner check below is therefore redundant with it and kept anyway,
+// because "cannot act on the guild owner" is a far better answer than "equal or
+// higher rank" for the one case every operator eventually tries.
+func (s *Service) requireTarget(
+	ctx context.Context,
+	guildID, userID string,
+	p permissions.Bits,
+	action string,
+) (*callerCtx, *Member, error) {
+	cc, err := s.requirePerm(ctx, guildID, p)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -223,16 +261,46 @@ func (s *Service) requireTarget(ctx context.Context, guildID, userID, action str
 		return nil, nil, err
 	}
 
-	if rank(cc.guild, cc.member) <= rank(cc.guild, target) {
-		return nil, nil, errors.Forbidden("cannot " + action + " a member of equal or higher rank")
+	if target.UserID == cc.guild.OwnerID {
+		return nil, nil, errors.Forbidden("cannot " + action + " the guild owner")
+	}
+
+	if err := s.requireOutranks(ctx, cc.guild.ID, cc.member.UserID, target.UserID, action); err != nil {
+		return nil, nil, err
 	}
 
 	return cc, target, nil
 }
 
+// requireOutranks fails unless actor's top role position is STRICTLY above
+// target's. Equality is a failure, not a pass: two members at the same position
+// have the same authority, and letting either act on the other would make the
+// outcome a race rather than a rule.
+func (s *Service) requireOutranks(ctx context.Context, guildID, actor, target uuid.UUID, action string) error {
+	pc, err := s.checker()
+	if err != nil {
+		return err
+	}
+
+	actorPos, err := pc.TopRolePosition(ctx, guildID, actor)
+	if err != nil {
+		return err
+	}
+	targetPos, err := pc.TopRolePosition(ctx, guildID, target)
+	if err != nil {
+		return err
+	}
+
+	if actorPos <= targetPos {
+		return errors.Forbidden("cannot " + action + " a member of equal or higher rank")
+	}
+	return nil
+}
+
 // CreateGuild creates a guild owned by the caller, with the caller as its first
-// member holding the "admin" role — both written in one transaction by the
-// repository, since a guild whose owner is not a member cannot be administered.
+// member and an @everyone role carrying permissions.DefaultEveryone — all written
+// in one transaction by the repository, since a guild whose owner is not a member
+// cannot be administered and a guild without @everyone grants nobody anything.
 //
 // It deliberately creates no channels: channels live in another package, and the
 // caller (the composition root wiring the CreateGuild RPC) seeds them.
@@ -290,7 +358,7 @@ func (s *Service) GetGuild(ctx context.Context, guildID string) (*Guild, error) 
 }
 
 // UpdateGuild applies partial updates (a nil pointer leaves a field unchanged) and
-// broadcasts GuildUpdated. Admin-only.
+// broadcasts GuildUpdated. Requires MANAGE_GUILD.
 //
 // An empty name is ignored rather than rejected, matching the rooms behavior the
 // clients already rely on; the channel-pointer fields accept an empty string to
@@ -303,7 +371,7 @@ func (s *Service) UpdateGuild(
 	iconURL, bannerURL, discoverySummary *string,
 	systemChannelID, rulesChannelID, afkChannelID *string,
 ) (*Guild, error) {
-	cc, err := s.requireAdmin(ctx, guildID, "update this guild")
+	cc, err := s.requirePerm(ctx, guildID, permissions.ManageGuild)
 	if err != nil {
 		return nil, err
 	}
@@ -376,11 +444,12 @@ func optionalUUID(v, field string) (*uuid.UUID, error) {
 }
 
 // DeleteGuild soft-deletes a guild and broadcasts GuildDeleted to its members.
-// Admin-only. The event is fanned out before the members' caches are dropped,
-// because after the delete the membership rows are still there — a soft delete
-// stays reversible.
+// Owner-only: there is no permission bit for it, by design (see requireOwner).
+//
+// The event is fanned out before the members' caches are dropped, because after
+// the delete the membership rows are still there — a soft delete stays reversible.
 func (s *Service) DeleteGuild(ctx context.Context, guildID string) error {
-	cc, err := s.requireAdmin(ctx, guildID, "delete this guild")
+	cc, err := s.requireOwner(ctx, guildID, "delete this guild")
 	if err != nil {
 		return err
 	}
@@ -388,6 +457,10 @@ func (s *Service) DeleteGuild(ctx context.Context, guildID string) error {
 	if err := s.repo.Delete(ctx, cc.guild.ID); err != nil {
 		return errors.Internal("failed to delete guild", err)
 	}
+
+	// A deleted guild resolves to NotFound, so every cached decision about it is
+	// now an answer to a question that no longer exists.
+	s.bumpEpoch(ctx, cc.guild.ID)
 
 	s.invalidateGuildLists(ctx, cc.guild.ID)
 
@@ -568,11 +641,7 @@ func (s *Service) LeaveGuild(ctx context.Context, guildID string) error {
 //
 // It exists here so the join event and the cache invalidation have exactly one
 // implementation, shared by every caller that can add a member.
-func (s *Service) AddMember(ctx context.Context, guildID, userID uuid.UUID, role string) error {
-	if !validRole(role) {
-		return errors.BadRequest("role must be one of member, moderator, admin")
-	}
-
+func (s *Service) AddMember(ctx context.Context, guildID, userID uuid.UUID) error {
 	banned, err := s.repo.IsBanned(ctx, guildID, userID)
 	if err != nil {
 		return errors.Internal("failed to check ban status", err)
@@ -587,16 +656,20 @@ func (s *Service) AddMember(ctx context.Context, guildID, userID uuid.UUID, role
 	}
 
 	if settings.MemberCap > 0 {
-		added, err := s.repo.AddMemberIfBelowCap(ctx, guildID, userID, role, settings.MemberCap)
+		added, err := s.repo.AddMemberIfBelowCap(ctx, guildID, userID, settings.MemberCap)
 		if err != nil {
 			return errors.Internal("failed to add member", err)
 		}
 		if !added {
 			return errors.Forbidden("guild is full")
 		}
-	} else if err := s.repo.AddMember(ctx, guildID, userID, role); err != nil {
+	} else if err := s.repo.AddMember(ctx, guildID, userID); err != nil {
 		return errors.Internal("failed to add member", err)
 	}
+
+	// Membership is the gate the resolver checks first: a cached "not a member,
+	// zero bits" from a moment ago would keep the new member locked out.
+	s.bumpEpoch(ctx, guildID)
 
 	if s.cache != nil {
 		_ = s.cache.Invalidate(ctx, userGuildsCacheKey(userID.String()))
@@ -624,6 +697,11 @@ func (s *Service) removeMember(ctx context.Context, guildID, userID uuid.UUID) e
 		return err
 	}
 
+	// Losing membership loses every permission, so the cached decisions have to go
+	// before anything else: they are what an in-flight request would still be
+	// authorized by.
+	s.bumpEpoch(ctx, guildID)
+
 	// Losing membership must also lose live voice, or a kicked user keeps hearing
 	// the call they were removed from.
 	s.evictFromVoice(ctx, guildID, userID)
@@ -647,18 +725,19 @@ func (s *Service) removeMember(ctx context.Context, guildID, userID uuid.UUID) e
 	return nil
 }
 
-// TransferOwnership hands a guild to another member, who is promoted to "admin" in
-// the same transaction. Owner-only: an admin cannot give away a guild that is not
-// theirs. The new owner must already be a member, so ownership can never point at
-// a non-member.
+// TransferOwnership hands a guild to another member. Owner-only, and not a
+// permission: an administrator cannot give away a guild that is not theirs. The
+// new owner must already be a member, so ownership can never point at a
+// non-member.
+//
+// Nobody is promoted and nobody is demoted. The resolver already grants the owner
+// every permission and ranks them above every role, so the transfer of owner_id is
+// the whole of the authority change; the previous owner keeps exactly the roles
+// they were holding, which for a guild founder is usually none.
 func (s *Service) TransferOwnership(ctx context.Context, guildID, newOwnerID string) (*Guild, error) {
-	cc, err := s.resolve(ctx, guildID)
+	cc, err := s.requireOwner(ctx, guildID, "transfer ownership")
 	if err != nil {
 		return nil, err
-	}
-
-	if cc.member.UserID != cc.guild.OwnerID {
-		return nil, errors.Forbidden("only the guild owner can transfer ownership")
 	}
 
 	newOwnerUUID, err := parseUserID(newOwnerID)
@@ -681,18 +760,15 @@ func (s *Service) TransferOwnership(ctx context.Context, guildID, newOwnerID str
 		return nil, err
 	}
 
+	// Two members' effective permissions just changed at once: the new owner gains
+	// everything and the old one drops to whatever their roles say.
+	s.bumpEpoch(ctx, cc.guild.ID)
+
 	guild, err := s.repo.GetByID(ctx, cc.guild.ID)
 	if err != nil {
 		return nil, err
 	}
 
-	s.broadcastToGuild(ctx, guild.ID, stamp(&streamv1.ServerEvent{Payload: &streamv1.ServerEvent_RoleChanged{
-		RoleChanged: &streamv1.RoleChanged{
-			GuildId: guild.ID.String(),
-			UserId:  newOwnerUUID.String(),
-			NewRole: commonv1.Role_ROLE_ADMIN,
-		},
-	}}))
 	s.broadcastToGuild(ctx, guild.ID, stamp(&streamv1.ServerEvent{Payload: &streamv1.ServerEvent_GuildUpdated{
 		GuildUpdated: &streamv1.GuildUpdated{Guild: toProtoGuild(guild)},
 	}}))
@@ -751,11 +827,11 @@ func (s *Service) GetGuildMember(ctx context.Context, guildID, userID string) (*
 }
 
 // KickMember removes a member from a guild without banning them — they may rejoin
-// through a new invite. Moderator-or-admin, and the caller must outrank the
+// through a new invite. Requires KICK_MEMBERS, and the caller must outrank the
 // target. reason is recorded on the audit entry, which is the only place a kick
 // leaves a trace: the membership row is gone.
 func (s *Service) KickMember(ctx context.Context, guildID, userID, reason string) error {
-	cc, target, err := s.requireTarget(ctx, guildID, userID, "kick")
+	cc, target, err := s.requireTarget(ctx, guildID, userID, permissions.KickMembers, "kick")
 	if err != nil {
 		return err
 	}
@@ -768,83 +844,22 @@ func (s *Service) KickMember(ctx context.Context, guildID, userID, reason string
 	return nil
 }
 
-// SetMemberRole changes a member's legacy_role and broadcasts RoleChanged.
-// Admin-only.
-//
-// The owner's role may not be changed (their rank does not come from the column
-// anyway), and a caller may not change their own role — that is the one edit that
-// could only ever be a self-promotion or an accidental lockout.
-func (s *Service) SetMemberRole(ctx context.Context, guildID, userID, role string) (*Member, error) {
-	cc, err := s.requireAdmin(ctx, guildID, "change roles")
-	if err != nil {
-		return nil, err
-	}
-
-	if !validRole(role) {
-		return nil, errors.BadRequest("role must be one of member, moderator, admin")
-	}
-
-	targetUUID, err := parseUserID(userID)
-	if err != nil {
-		return nil, err
-	}
-
-	if targetUUID == cc.member.UserID {
-		return nil, errors.BadRequest("cannot change your own role")
-	}
-	if targetUUID == cc.guild.OwnerID {
-		return nil, errors.Forbidden("cannot change the guild owner's role")
-	}
-
-	updated, err := s.repo.SetMemberRole(ctx, cc.guild.ID, targetUUID, role)
-	if err != nil {
-		return nil, errors.Internal("failed to set role", err)
-	}
-	if !updated {
-		return nil, errors.NotFound("member not found")
-	}
-
-	s.broadcastToGuild(ctx, cc.guild.ID, stamp(&streamv1.ServerEvent{Payload: &streamv1.ServerEvent_RoleChanged{
-		RoleChanged: &streamv1.RoleChanged{
-			GuildId: cc.guild.ID.String(),
-			UserId:  targetUUID.String(),
-			NewRole: roleToProto(role),
-		},
-	}}))
-
-	s.auditMemberAction(ctx, cc.guild.ID, cc.member.UserID, targetUUID, AuditMemberRoleUpdate,
-		map[string]interface{}{"new_role": role})
-
-	return s.repo.GetMember(ctx, cc.guild.ID, targetUUID)
-}
-
-// validRole reports whether role is one of the three legacy_role values. The
-// membership_role enum would reject anything else anyway; checking here turns a
-// constraint violation into a clear InvalidArgument.
-func validRole(role string) bool {
-	switch role {
-	case RoleMember, RoleModerator, RoleAdmin:
-		return true
-	default:
-		return false
-	}
-}
-
-// SetOwnNickname sets the caller's own per-guild nickname; any member may do this.
-// An empty nickname clears it.
+// SetOwnNickname sets the caller's own per-guild nickname. Requires
+// CHANGE_NICKNAME, which @everyone holds by default — the bit exists so a guild
+// can take it away. An empty nickname clears it.
 func (s *Service) SetOwnNickname(ctx context.Context, guildID, nickname string) (*Member, error) {
-	cc, err := s.resolve(ctx, guildID)
+	cc, err := s.requirePerm(ctx, guildID, permissions.ChangeNickname)
 	if err != nil {
 		return nil, err
 	}
 	return s.setNickname(ctx, cc.guild.ID, cc.member.UserID, nickname)
 }
 
-// SetMemberNickname sets another member's per-guild nickname.
-// Moderator-or-admin, and the caller must outrank the target. An empty nickname
+// SetMemberNickname sets another member's per-guild nickname. Requires
+// MANAGE_NICKNAMES, and the caller must outrank the target. An empty nickname
 // clears it.
 func (s *Service) SetMemberNickname(ctx context.Context, guildID, userID, nickname string) (*Member, error) {
-	cc, target, err := s.requireTarget(ctx, guildID, userID, "rename")
+	cc, target, err := s.requireTarget(ctx, guildID, userID, permissions.ManageNicknames, "rename")
 	if err != nil {
 		return nil, err
 	}
@@ -884,14 +899,14 @@ func (s *Service) SetOwnGuildAvatar(ctx context.Context, guildID, avatarURL stri
 	return s.repo.GetMember(ctx, cc.guild.ID, cc.member.UserID)
 }
 
-// BanMember bans a user and removes their membership. Moderator-or-admin, and the
-// caller must outrank the target. duration of 0 means a permanent ban.
+// BanMember bans a user and removes their membership. Requires BAN_MEMBERS, and
+// the caller must outrank the target. duration of 0 means a permanent ban.
 //
 // The ban is recorded before the membership is dropped: the reverse order would
 // leave a window in which the user is out of the guild but not yet banned, and a
 // pending invite could let them straight back in.
 func (s *Service) BanMember(ctx context.Context, guildID, userID, reason string, duration time.Duration) error {
-	cc, target, err := s.requireTarget(ctx, guildID, userID, "ban")
+	cc, target, err := s.requireTarget(ctx, guildID, userID, permissions.BanMembers, "ban")
 	if err != nil {
 		return err
 	}
@@ -915,11 +930,11 @@ func (s *Service) BanMember(ctx context.Context, guildID, userID, reason string,
 	return nil
 }
 
-// UnbanMember lifts a ban. Moderator-or-admin. The target is not a member (that is
-// what being banned means), so this cannot use the rank check — any moderator may
-// unban.
+// UnbanMember lifts a ban. Requires BAN_MEMBERS. The target is not a member (that
+// is what being banned means), so there are no role positions to compare and the
+// rank check does not apply — anyone who may ban may unban.
 func (s *Service) UnbanMember(ctx context.Context, guildID, userID string) error {
-	cc, err := s.requireModerator(ctx, guildID, "unban members")
+	cc, err := s.requirePerm(ctx, guildID, permissions.BanMembers)
 	if err != nil {
 		return err
 	}
@@ -941,11 +956,11 @@ func (s *Service) UnbanMember(ctx context.Context, guildID, userID string) error
 	return nil
 }
 
-// ListBans returns the guild's active bans. Moderator-or-admin: the ban list names
-// users and the moderators who acted, which ordinary members have no business
-// reading.
+// ListBans returns the guild's active bans. Requires BAN_MEMBERS: the ban list
+// names users and the moderators who acted, which ordinary members have no
+// business reading.
 func (s *Service) ListBans(ctx context.Context, guildID string) ([]Ban, error) {
-	cc, err := s.requireModerator(ctx, guildID, "list bans")
+	cc, err := s.requirePerm(ctx, guildID, permissions.BanMembers)
 	if err != nil {
 		return nil, err
 	}
@@ -953,11 +968,11 @@ func (s *Service) ListBans(ctx context.Context, guildID string) ([]Ban, error) {
 }
 
 // TimeoutMember silences a member until a deadline without removing them, or
-// clears the timeout when duration is 0. Moderator-or-admin, and the caller must
-// outrank the target. reason is recorded on the audit entry — guild_members has
-// only the deadline column, so the trail is where the justification lives.
+// clears the timeout when duration is 0. Requires MODERATE_MEMBERS, and the caller
+// must outrank the target. reason is recorded on the audit entry — guild_members
+// has only the deadline column, so the trail is where the justification lives.
 func (s *Service) TimeoutMember(ctx context.Context, guildID, userID string, duration time.Duration, reason string) (*Member, error) {
-	cc, target, err := s.requireTarget(ctx, guildID, userID, "time out")
+	cc, target, err := s.requireTarget(ctx, guildID, userID, permissions.ModerateMembers, "time out")
 	if err != nil {
 		return nil, err
 	}
@@ -978,10 +993,10 @@ func (s *Service) TimeoutMember(ctx context.Context, guildID, userID string, dur
 	return s.repo.GetMember(ctx, cc.guild.ID, target.UserID)
 }
 
-// VoiceMuteMember mutes a member across the guild's voice channels.
-// Moderator-or-admin, and the caller must outrank the target.
+// VoiceMuteMember mutes a member across the guild's voice channels. Requires
+// MUTE_MEMBERS, and the caller must outrank the target.
 func (s *Service) VoiceMuteMember(ctx context.Context, guildID, userID string) error {
-	cc, target, err := s.requireTarget(ctx, guildID, userID, "voice mute")
+	cc, target, err := s.requireTarget(ctx, guildID, userID, permissions.MuteMembers, "voice mute")
 	if err != nil {
 		return err
 	}
@@ -994,10 +1009,10 @@ func (s *Service) VoiceMuteMember(ctx context.Context, guildID, userID string) e
 	return nil
 }
 
-// VoiceUnmuteMember lifts a guild voice mute. Moderator-or-admin, and the caller
-// must outrank the target.
+// VoiceUnmuteMember lifts a guild voice mute. Requires MUTE_MEMBERS, and the
+// caller must outrank the target.
 func (s *Service) VoiceUnmuteMember(ctx context.Context, guildID, userID string) error {
-	cc, target, err := s.requireTarget(ctx, guildID, userID, "voice unmute")
+	cc, target, err := s.requireTarget(ctx, guildID, userID, permissions.MuteMembers, "voice unmute")
 	if err != nil {
 		return err
 	}
@@ -1014,8 +1029,8 @@ func (s *Service) VoiceUnmuteMember(ctx context.Context, guildID, userID string)
 	return nil
 }
 
-// GetGuildSettings returns the guild's settings. Members only — who_can_invite and
-// the feature toggles drive client behavior for everyone.
+// GetGuildSettings returns the guild's settings. Members only — the feature
+// toggles drive client behavior for everyone.
 func (s *Service) GetGuildSettings(ctx context.Context, guildID string) (GuildSettings, error) {
 	cc, err := s.resolve(ctx, guildID)
 	if err != nil {
@@ -1026,16 +1041,17 @@ func (s *Service) GetGuildSettings(ctx context.Context, guildID string) (GuildSe
 
 // UpdateGuildSettings replaces the guild's settings wholesale (it is not a partial
 // update: the word-filter list is replaced, so an omitted word is a removed word).
-// Admin-only.
+// Requires MANAGE_GUILD.
+//
+// Who may invite is deliberately not settable here any more: it is the
+// CREATE_INVITE permission on the guild's @everyone role, edited through the roles
+// service. Two ways to express one rule is two answers to one question.
 func (s *Service) UpdateGuildSettings(ctx context.Context, guildID string, settings GuildSettings) (GuildSettings, error) {
-	cc, err := s.requireAdmin(ctx, guildID, "change guild settings")
+	cc, err := s.requirePerm(ctx, guildID, permissions.ManageGuild)
 	if err != nil {
 		return GuildSettings{}, err
 	}
 
-	if settings.WhoCanInvite != RoleMember && settings.WhoCanInvite != RoleModerator {
-		return GuildSettings{}, errors.BadRequest("who_can_invite must be member or moderator")
-	}
 	if settings.MemberCap < 0 || settings.RetentionDays < 0 {
 		return GuildSettings{}, errors.BadRequest("member_cap and retention_days must not be negative")
 	}
@@ -1048,7 +1064,6 @@ func (s *Service) UpdateGuildSettings(ctx context.Context, guildID string, setti
 	// only that "someone changed the settings" would not let a reader reconstruct
 	// what changed.
 	s.auditGuildAction(ctx, cc.guild.ID, cc.member.UserID, AuditGuildSettingsUpdate, map[string]interface{}{
-		"who_can_invite":        settings.WhoCanInvite,
 		"require_approval":      settings.RequireApproval,
 		"member_cap":            settings.MemberCap,
 		"retention_days":        settings.RetentionDays,

@@ -245,26 +245,6 @@ func (h *Handler) KickMember(ctx context.Context, req *guildsv1.KickMemberReques
 	return &guildsv1.EmptyResponse{}, nil
 }
 
-// SetMemberRole handles the SetMemberRole RPC, mapping the proto enum to the
-// legacy_role string; admin-only enforcement lives in the service.
-func (h *Handler) SetMemberRole(ctx context.Context, req *guildsv1.SetMemberRoleRequest) (*commonv1.GuildMember, error) {
-	if req.GetGuildId() == "" || req.GetUserId() == "" {
-		return nil, errors.ToGRPCError(errors.BadRequest("guild_id and user_id are required"))
-	}
-
-	role, ok := roleFromProto(req.GetRole())
-	if !ok {
-		return nil, errors.ToGRPCError(errors.BadRequest("role is required"))
-	}
-
-	member, err := h.service.SetMemberRole(ctx, req.GetGuildId(), req.GetUserId(), role)
-	if err != nil {
-		return nil, errors.ToGRPCError(err)
-	}
-
-	return toProtoMember(member), nil
-}
-
 // SetOwnNickname handles the SetOwnNickname RPC; an empty nickname clears it.
 func (h *Handler) SetOwnNickname(ctx context.Context, req *guildsv1.SetOwnNicknameRequest) (*commonv1.GuildMember, error) {
 	if req.GetGuildId() == "" {
@@ -500,13 +480,16 @@ func toProtoPreview(p *Preview) *guildsv1.GuildPreview {
 }
 
 // toProtoMember converts a domain Member to the wire commonv1.GuildMember.
+//
 // TimeoutUntil stays nil when unset rather than becoming the zero timestamp, so a
-// client can tell "not timed out" from "timed out at the epoch".
+// client can tell "not timed out" from "timed out at the epoch". RoleIds replaces
+// the old single `role` enum field and, like the domain slice, omits @everyone:
+// every member holds it, so listing it would carry no information.
 func toProtoMember(m *Member) *commonv1.GuildMember {
 	pm := &commonv1.GuildMember{
 		GuildId:   m.GuildID.String(),
 		UserId:    m.UserID.String(),
-		Role:      roleToProto(m.Role),
+		RoleIds:   uuidStrings(m.RoleIDs),
 		Nickname:  derefString(m.Nickname),
 		AvatarUrl: derefString(m.AvatarURL),
 		JoinedAt:  timestamppb.New(m.JoinedAt),
@@ -518,10 +501,22 @@ func toProtoMember(m *Member) *commonv1.GuildMember {
 	return pm
 }
 
+// uuidStrings renders a slice of ids for the wire, returning nil for an empty
+// input so the field is simply absent rather than an empty list.
+func uuidStrings(ids []uuid.UUID) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = id.String()
+	}
+	return out
+}
+
 // toProtoSettings converts domain settings to the wire message.
 func toProtoSettings(s GuildSettings) *guildsv1.GuildSettings {
 	return &guildsv1.GuildSettings{
-		WhoCanInvite:        s.WhoCanInvite,
 		RequireApproval:     s.RequireApproval,
 		MemberCap:           int32(s.MemberCap),
 		RetentionDays:       int32(s.RetentionDays),
@@ -535,7 +530,6 @@ func toProtoSettings(s GuildSettings) *guildsv1.GuildSettings {
 // fromProtoSettings converts the wire settings message to the domain struct.
 func fromProtoSettings(s *guildsv1.GuildSettings) GuildSettings {
 	return GuildSettings{
-		WhoCanInvite:        s.GetWhoCanInvite(),
 		RequireApproval:     s.GetRequireApproval(),
 		MemberCap:           int(s.GetMemberCap()),
 		RetentionDays:       int(s.GetRetentionDays()),
@@ -543,36 +537,6 @@ func fromProtoSettings(s *guildsv1.GuildSettings) GuildSettings {
 		GifsEnabled:         s.GetGifsEnabled(),
 		StickersEnabled:     s.GetStickersEnabled(),
 		WordFilters:         s.GetWordFilters(),
-	}
-}
-
-// roleToProto maps a legacy_role string to the wire enum. An unrecognized value
-// maps to ROLE_MEMBER, the least privileged option, so a future enum value can
-// never be read as more authority than it is.
-func roleToProto(role string) commonv1.Role {
-	switch role {
-	case RoleAdmin:
-		return commonv1.Role_ROLE_ADMIN
-	case RoleModerator:
-		return commonv1.Role_ROLE_MODERATOR
-	default:
-		return commonv1.Role_ROLE_MEMBER
-	}
-}
-
-// roleFromProto maps the wire enum to a legacy_role string, reporting false for
-// ROLE_UNSPECIFIED (and anything unknown) so the caller can reject the request
-// rather than default a role assignment.
-func roleFromProto(role commonv1.Role) (string, bool) {
-	switch role {
-	case commonv1.Role_ROLE_MEMBER:
-		return RoleMember, true
-	case commonv1.Role_ROLE_MODERATOR:
-		return RoleModerator, true
-	case commonv1.Role_ROLE_ADMIN:
-		return RoleAdmin, true
-	default:
-		return "", false
 	}
 }
 
