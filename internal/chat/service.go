@@ -9,13 +9,14 @@ import (
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
 	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
+	"github.com/Alexander-D-Karpov/concord/internal/channels"
 	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
 	"github.com/Alexander-D-Karpov/concord/internal/events"
+	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/editing"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/mentions"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/slowmode"
-	"github.com/Alexander-D-Karpov/concord/internal/rooms"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -33,7 +34,8 @@ type MessagePusher interface {
 type Service struct {
 	repo       *Repository
 	hub        *events.Hub
-	roomsRepo  *rooms.Repository
+	channels   *channels.Repository
+	guilds     *guilds.Repository
 	cache      *cache.AsidePattern
 	slowmode   *slowmode.Service
 	mentions   *mentions.Parser
@@ -48,11 +50,12 @@ func (s *Service) SetPusher(p MessagePusher) { s.push = p }
 // NewService assembles the room-messaging Service from its collaborators. A nil
 // aside disables caching; a nil slowmode, mentions, hub, or editReader disables
 // the corresponding feature at call time.
-func NewService(repo *Repository, roomsRepo *rooms.Repository, hub *events.Hub, aside *cache.AsidePattern, sm *slowmode.Service, mp *mentions.Parser, rec *editing.Recorder, er *editing.Reader) *Service {
+func NewService(repo *Repository, channelsRepo *channels.Repository, guildsRepo *guilds.Repository, hub *events.Hub, aside *cache.AsidePattern, sm *slowmode.Service, mp *mentions.Parser, rec *editing.Recorder, er *editing.Reader) *Service {
 	return &Service{
 		repo:       repo,
 		hub:        hub,
-		roomsRepo:  roomsRepo,
+		channels:   channelsRepo,
+		guilds:     guildsRepo,
 		cache:      aside,
 		slowmode:   sm,
 		mentions:   mp,
@@ -106,7 +109,7 @@ func (s *Service) isMember(ctx context.Context, roomID, userID uuid.UUID) (bool,
 	key := fmt.Sprintf("m:%s:%s", roomID.String(), userID.String())
 
 	loader := func() (interface{}, error) {
-		_, err := s.roomsRepo.GetMember(ctx, roomID, userID)
+		_, err := s.channels.GetMember(ctx, roomID, userID)
 		if err != nil {
 			if errors.IsNotFound(err) {
 				return false, nil
@@ -125,7 +128,7 @@ func (s *Service) isMember(ctx context.Context, roomID, userID uuid.UUID) (bool,
 		}
 	}
 
-	_, err := s.roomsRepo.GetMember(ctx, roomID, userID)
+	_, err := s.channels.GetMember(ctx, roomID, userID)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			return false, nil
@@ -174,21 +177,23 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 		return nil, errors.Forbidden("not a room member")
 	}
 
-	// Load room settings and the author's role once; both feed the post policy,
-	// slow mode, and word filtering below.
-	settings, err := s.roomsRepo.GetSettings(ctx, roomUUID)
+	// Settings are guild-scoped, so resolve the channel's guild first. Both the
+	// word filter and slow mode read from here.
+	//
+	// The old who_can_post gate is deliberately gone: it was dropped with
+	// room_settings and is expressed as a SEND_MESSAGES channel overwrite by the
+	// permission system, so reinstating a role check here would fight that.
+	settings, err := s.guildSettingsForChannel(ctx, roomUUID)
 	if err != nil {
-		return nil, errors.Internal("failed to load room settings", err)
+		return nil, err
 	}
+
+	// The author's role is still needed for the slow-mode exemption below.
 	role := "member"
-	if member, err := s.roomsRepo.GetMember(ctx, roomUUID, authorUUID); err == nil && member != nil {
+	if member, err := s.channels.GetMember(ctx, roomUUID, authorUUID); err == nil && member != nil {
 		role = member.Role
 	} else if err != nil && !errors.IsNotFound(err) {
 		return nil, errors.Internal("failed to get member", err)
-	}
-
-	if settings.WhoCanPost == "moderator" && role != "moderator" && role != "admin" {
-		return nil, errors.Forbidden("only moderators can post in this room")
 	}
 
 	// Mask any configured filter words before the message is persisted or parsed.
@@ -260,7 +265,7 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 	}
 
 	if s.push != nil {
-		if members, err := s.roomsRepo.ListMembers(ctx, roomUUID); err == nil {
+		if members, err := s.channels.ListMembers(ctx, roomUUID); err == nil {
 			for _, mem := range members {
 				if mem.UserID == authorUUID {
 					continue
@@ -388,10 +393,10 @@ func (s *Service) EditMessage(ctx context.Context, roomID string, messageID int6
 		return nil, errors.Forbidden("can only edit own messages")
 	}
 
-	// Apply the room's word filter to edited content too, so an edit cannot bypass it.
-	settings, err := s.roomsRepo.GetSettings(ctx, msg.RoomID)
+	// Apply the guild's word filter to edited content too, so an edit cannot bypass it.
+	settings, err := s.guildSettingsForChannel(ctx, msg.RoomID)
 	if err != nil {
-		return nil, errors.Internal("failed to load room settings", err)
+		return nil, err
 	}
 	content = censorWords(content, settings.WordFilters)
 
@@ -901,4 +906,19 @@ func (s *Service) GetEditHistory(ctx context.Context, roomID string, messageID i
 		return nil, errors.Internal("edit history not available", nil)
 	}
 	return s.editReader.ListRoom(ctx, messageID)
+}
+
+// guildSettingsForChannel resolves the settings of the guild owning channelID.
+// Settings moved from per-room to per-guild when rooms became channels, so every
+// read needs this extra hop.
+func (s *Service) guildSettingsForChannel(ctx context.Context, channelID uuid.UUID) (guilds.GuildSettings, error) {
+	guildID, err := s.channels.GuildIDFor(ctx, channelID)
+	if err != nil {
+		return guilds.GuildSettings{}, errors.Internal("failed to resolve channel guild", err)
+	}
+	settings, err := s.guilds.GetSettings(ctx, guildID)
+	if err != nil {
+		return guilds.GuildSettings{}, errors.Internal("failed to load guild settings", err)
+	}
+	return settings, nil
 }

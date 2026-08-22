@@ -22,8 +22,12 @@ func TestPurgeOnceSoftDeletesExpired(t *testing.T) {
 	roomA := testutil.SeedRoom(t, pool, owner, 0) // retention 1 day
 	roomB := testutil.SeedRoom(t, pool, owner, 0) // retention disabled
 
-	mustExec(t, pool, `INSERT INTO room_settings (room_id, retention_days) VALUES ($1, 1)`, roomA)
-	mustExec(t, pool, `INSERT INTO room_settings (room_id, retention_days) VALUES ($1, 0)`, roomB)
+	// Retention is a guild setting now, so it is configured on each channel's
+	// guild rather than on the channel itself.
+	mustExec(t, pool, `INSERT INTO guild_settings (guild_id, retention_days)
+		SELECT guild_id, 1 FROM channels WHERE id = $1`, roomA)
+	mustExec(t, pool, `INSERT INTO guild_settings (guild_id, retention_days)
+		SELECT guild_id, 0 FROM channels WHERE id = $1`, roomB)
 
 	// roomA: one old message (should purge), one recent (should stay).
 	oldMsg := int64(1000001)

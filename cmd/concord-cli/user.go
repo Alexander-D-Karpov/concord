@@ -209,7 +209,7 @@ func userSetRoleCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				ok, err := roomsRepo(pool, c).SetMemberRole(ctx, roomID, userID, role)
+				ok, err := guildsRepo(pool, c).SetMemberRole(ctx, roomID, userID, role)
 				if err != nil {
 					return err
 				}

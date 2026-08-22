@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package concord.channels.v1;
+
+option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/channels/v1;channelsv1";
+
+import "google/api/annotations.proto";
+import "google/protobuf/wrappers.proto";
+import "common/v1/types.proto";
+
+message CreateChannelRequest {
+  string guild_id = 1;
+  string name = 2;
+  concord.common.v1.ChannelType type = 3;
+  string topic = 4;
+  string parent_id = 5;         // owning category; empty for top-level
+  string region = 6;            // voice only
+}
+
+message GetChannelRequest { string channel_id = 1; }
+
+message UpdateChannelRequest {
+  string channel_id = 1;
+  google.protobuf.StringValue name = 2;
+  google.protobuf.StringValue topic = 3;
+  google.protobuf.BoolValue nsfw = 4;
+  google.protobuf.BoolValue archived = 5;
+  google.protobuf.Int32Value slow_mode_interval = 6;
+  google.protobuf.Int32Value bitrate = 7;      // voice only
+  google.protobuf.Int32Value user_limit = 8;   // voice only
+}
+
+message DeleteChannelRequest { string channel_id = 1; }
+
+message ListChannelsRequest { string guild_id = 1; }
+message ListChannelsResponse { repeated concord.common.v1.Channel channels = 1; }
+
+// ChannelMove is one channel's new place in the tree. Reordering is submitted as a
+// batch and applied in a single transaction, because applying moves one at a time
+// transiently violates position uniqueness and leaves a visibly scrambled sidebar
+// if the client dies midway.
+message ChannelMove {
+  string channel_id = 1;
+  int32 position = 2;
+  string parent_id = 3;         // empty moves the channel to top level
+}
+message ReorderChannelsRequest {
+  string guild_id = 1;
+  repeated ChannelMove moves = 2;
+}
+
+message AttachVoiceServerRequest {
+  string channel_id = 1;
+  string voice_server_id = 2;
+}
+
+message SetChannelSlowModeRequest {
+  string channel_id = 1;
+  int32 seconds = 2;
+}
+
+message EmptyResponse {}
+
+service ChannelsService {
+  rpc CreateChannel(CreateChannelRequest) returns (concord.common.v1.Channel) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/channels" body: "*" };
+  }
+  rpc GetChannel(GetChannelRequest) returns (concord.common.v1.Channel) {
+    option (google.api.http) = { get: "/v1/channels/{channel_id}" };
+  }
+  rpc UpdateChannel(UpdateChannelRequest) returns (concord.common.v1.Channel) {
+    option (google.api.http) = { patch: "/v1/channels/{channel_id}" body: "*" };
+  }
+  rpc DeleteChannel(DeleteChannelRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/channels/{channel_id}" };
+  }
+  rpc ListChannels(ListChannelsRequest) returns (ListChannelsResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/channels" };
+  }
+  rpc ReorderChannels(ReorderChannelsRequest) returns (ListChannelsResponse) {
+    option (google.api.http) = { patch: "/v1/guilds/{guild_id}/channels" body: "*" };
+  }
+  rpc AttachVoiceServer(AttachVoiceServerRequest) returns (concord.common.v1.Channel) {
+    option (google.api.http) = { post: "/v1/channels/{channel_id}/voice-server" body: "*" };
+  }
+  rpc SetChannelSlowMode(SetChannelSlowModeRequest) returns (concord.common.v1.Channel) {
+    option (google.api.http) = { put: "/v1/channels/{channel_id}/slow-mode" body: "*" };
+  }
+}

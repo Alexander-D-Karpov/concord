@@ -7,6 +7,7 @@ import (
 
 	"github.com/Alexander-D-Karpov/concord/internal/audit"
 	"github.com/Alexander-D-Karpov/concord/internal/common/config"
+	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -21,7 +22,7 @@ func banActor(ctx context.Context, pool *pgxpool.Pool, roomID uuid.UUID, by stri
 		return resolveUserID(ctx, pool, by)
 	}
 	var creator uuid.UUID
-	err := pool.QueryRow(ctx, `SELECT created_by FROM rooms WHERE id = $1`, roomID).Scan(&creator)
+	err := pool.QueryRow(ctx, `SELECT created_by FROM channels WHERE id = $1`, roomID).Scan(&creator)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("resolve room creator for ban attribution: %w", err)
 	}
@@ -29,7 +30,7 @@ func banActor(ctx context.Context, pool *pgxpool.Pool, roomID uuid.UUID, by stri
 }
 
 func banCmd() *cobra.Command {
-	var room, user, by string
+	var room, user, by, reason string
 	var duration int64
 	cmd := &cobra.Command{
 		Use:   "ban",
@@ -56,8 +57,8 @@ func banCmd() *cobra.Command {
 					t := time.Now().Add(time.Duration(duration) * time.Second)
 					expiresAt = &t
 				}
-				repo := roomsRepo(pool, c)
-				if err := repo.AddBan(ctx, roomID, targetID, actor, expiresAt); err != nil {
+				repo := guildsRepo(pool, c)
+				if err := repo.AddBan(ctx, roomID, targetID, actor, reason, expiresAt); err != nil {
 					return err
 				}
 				if err := repo.RemoveMember(ctx, roomID, targetID); err != nil {
@@ -65,9 +66,9 @@ func banCmd() *cobra.Command {
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "note: could not remove membership: %v\n", err)
 				}
 				_ = audit.NewLogger(pool, zap.NewNop()).Log(ctx, audit.Event{
-					RoomID: room, UserID: actor.String(), Action: "user.ban",
+					GuildID: room, UserID: actor.String(), Action: guilds.AuditMemberBan,
 					ResourceID: targetID.String(), ResourceType: "user",
-					Metadata: map[string]interface{}{"via": "cli", "duration_seconds": duration},
+					Metadata: map[string]interface{}{"via": "cli", "duration_seconds": duration, "reason": reason},
 				})
 				fmt.Printf("banned %s from room %s\n", user, room)
 				return nil
@@ -78,6 +79,7 @@ func banCmd() *cobra.Command {
 	cmd.Flags().StringVar(&user, "user", "", "user handle or UUID (required)")
 	cmd.Flags().StringVar(&by, "by", "", "attribute the ban to this handle/UUID (default: room creator)")
 	cmd.Flags().Int64Var(&duration, "duration", 0, "ban duration in seconds (0 = permanent)")
+	cmd.Flags().StringVar(&reason, "reason", "", "reason recorded on the ban and in the audit log")
 	return cmd
 }
 
@@ -99,7 +101,7 @@ func unbanCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				removed, err := roomsRepo(pool, c).RemoveBan(ctx, roomID, targetID)
+				removed, err := guildsRepo(pool, c).RemoveBan(ctx, roomID, targetID)
 				if err != nil {
 					return err
 				}
@@ -128,7 +130,7 @@ func listBansCmd() *cobra.Command {
 				return fmt.Errorf("invalid --room (want a UUID)")
 			}
 			return withDB(func(ctx context.Context, _ *config.Config, pool *pgxpool.Pool, c *cache.Cache) error {
-				bans, err := roomsRepo(pool, c).ListBans(ctx, roomID)
+				bans, err := guildsRepo(pool, c).ListBans(ctx, roomID)
 				if err != nil {
 					return err
 				}

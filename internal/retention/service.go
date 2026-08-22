@@ -22,18 +22,22 @@ func NewService(pool *pgxpool.Pool, logger *zap.Logger) *Service {
 }
 
 // PurgeOnce soft-deletes (sets deleted_at) every not-yet-deleted message whose age
-// exceeds its room's retention_days, across all rooms with retention enabled
-// (retention_days > 0). It returns the number of messages purged. Rooms with
-// retention_days = 0 (the default) are left untouched.
+// exceeds the retention_days of the guild owning its channel. It returns the number
+// of messages purged. Guilds with retention_days = 0 (the default) are untouched.
+//
+// Retention is a guild-level setting, so this is a three-way join through channels
+// rather than the direct message-to-settings join it used to be: the semantics
+// widened from per-room to per-guild when rooms became channels.
 func (s *Service) PurgeOnce(ctx context.Context) (int64, error) {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE messages AS m
 		SET deleted_at = NOW()
-		FROM room_settings AS rs
-		WHERE m.room_id = rs.room_id
-		  AND rs.retention_days > 0
+		FROM guild_settings AS gs
+		JOIN channels AS c ON c.guild_id = gs.guild_id
+		WHERE m.room_id = c.id
+		  AND gs.retention_days > 0
 		  AND m.deleted_at IS NULL
-		  AND m.created_at < NOW() - make_interval(days => rs.retention_days)
+		  AND m.created_at < NOW() - make_interval(days => gs.retention_days)
 	`)
 	if err != nil {
 		return 0, err

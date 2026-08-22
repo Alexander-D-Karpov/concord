@@ -126,7 +126,7 @@ func (r *Repository) GetRoomUnreadCount(ctx context.Context, userID, roomID uuid
 func (r *Repository) GetAllRoomUnreadCounts(ctx context.Context, userID uuid.UUID) ([]RoomUnreadInfo, error) {
 	query := `
 		WITH user_rooms AS (
-			SELECT room_id FROM memberships WHERE user_id = $1
+			SELECT room_id FROM channel_members WHERE user_id = $1
 		),
 		read_positions AS (
 			SELECT room_id, last_read_message_id

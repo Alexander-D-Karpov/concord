@@ -20,7 +20,7 @@ import (
 func TestLoadMessageForBookmarkEnforcesAccess(t *testing.T) {
 	pool := testutil.Pool(t)
 	testutil.Truncate(t, pool, "bookmarks", "messages", "dm_messages", "dm_participants",
-		"dm_channels", "memberships", "rooms", "users")
+		"dm_channels", "guild_members", "channels", "guilds", "users")
 
 	ctx := context.Background()
 	repo := features.NewRepository(pool)
@@ -83,7 +83,7 @@ func TestLoadMessageForBookmarkEnforcesAccess(t *testing.T) {
 // save time rather than joined at read time.
 func TestBookmarkSnapshotSurvivesSourceDeletion(t *testing.T) {
 	pool := testutil.Pool(t)
-	testutil.Truncate(t, pool, "bookmarks", "messages", "memberships", "rooms", "users")
+	testutil.Truncate(t, pool, "bookmarks", "messages", "guild_members", "channels", "guilds", "users")
 
 	ctx := context.Background()
 	repo := features.NewRepository(pool)
@@ -126,7 +126,7 @@ func TestBookmarkSnapshotSurvivesSourceDeletion(t *testing.T) {
 // previously accepted and ignored.
 func TestBookmarkSearchAndKeysetPaging(t *testing.T) {
 	pool := testutil.Pool(t)
-	testutil.Truncate(t, pool, "bookmarks", "messages", "memberships", "rooms", "users")
+	testutil.Truncate(t, pool, "bookmarks", "messages", "guild_members", "channels", "guilds", "users")
 
 	ctx := context.Background()
 	repo := features.NewRepository(pool)

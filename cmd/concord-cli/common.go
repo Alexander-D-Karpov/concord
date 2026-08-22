@@ -6,9 +6,9 @@ import (
 	"os"
 
 	"github.com/Alexander-D-Karpov/concord/internal/common/config"
+	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/db"
-	"github.com/Alexander-D-Karpov/concord/internal/rooms"
 	"github.com/Alexander-D-Karpov/concord/internal/users"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
@@ -68,13 +68,13 @@ func withCache(fn func(ctx context.Context, cfg *config.Config, c *cache.Cache) 
 	return fn(context.Background(), cfg, c)
 }
 
-// roomsRepo builds a rooms repository, cache-backed when a cache is available so
+// guildsRepo builds a guilds repository, cache-backed when a cache is available so
 // mutations invalidate the shared cache the running server reads.
-func roomsRepo(pool *pgxpool.Pool, c *cache.Cache) *rooms.Repository {
+func guildsRepo(pool *pgxpool.Pool, c *cache.Cache) *guilds.Repository {
 	if c != nil {
-		return rooms.NewRepositoryWithCache(pool, c)
+		return guilds.NewRepositoryWithCache(pool, c)
 	}
-	return rooms.NewRepository(pool)
+	return guilds.NewRepository(pool)
 }
 
 // usersRepo builds a users repository, cache-backed when a cache is available.

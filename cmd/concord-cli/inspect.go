@@ -26,7 +26,8 @@ func statsCmd() *cobra.Command {
 					query string
 				}{
 					{"users", `SELECT count(*) FROM users`},
-					{"rooms", `SELECT count(*) FROM rooms WHERE deleted_at IS NULL`},
+					{"guilds", `SELECT count(*) FROM guilds WHERE deleted_at IS NULL`},
+					{"channels", `SELECT count(*) FROM channels WHERE deleted_at IS NULL`},
 					{"messages", `SELECT count(*) FROM messages WHERE deleted_at IS NULL`},
 					{"voice servers", `SELECT count(*) FROM voice_servers`},
 				}

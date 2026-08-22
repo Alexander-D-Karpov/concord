@@ -243,12 +243,17 @@ func (s *Service) AssignToVoice(ctx context.Context, roomID, userID, region stri
 		return nil, apperr.BadRequest("invalid room_id")
 	}
 
+	// type = 1 is a voice channel. Without this guard, joining voice on a text
+	// channel silently assigned a server and produced a call nobody could see.
 	var roomVoiceServerID *uuid.UUID
 	err = s.pool.QueryRow(ctx, `
-		SELECT voice_server_id FROM rooms WHERE id = $1 AND deleted_at IS NULL
+		SELECT voice_server_id FROM channels WHERE id = $1 AND type = 1 AND deleted_at IS NULL
 	`, roomUUID).Scan(&roomVoiceServerID)
-	if err != nil && !stderrors.Is(err, pgx.ErrNoRows) {
-		return nil, apperr.Internal("failed to get room", err)
+	if stderrors.Is(err, pgx.ErrNoRows) {
+		return nil, apperr.BadRequest("channel is not a voice channel")
+	}
+	if err != nil {
+		return nil, apperr.Internal("failed to get channel", err)
 	}
 
 	var server *voiceServer

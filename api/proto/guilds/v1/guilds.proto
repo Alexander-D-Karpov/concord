@@ -1,0 +1,257 @@
+syntax = "proto3";
+
+package concord.guilds.v1;
+
+option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/guilds/v1;guildsv1";
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+import "common/v1/types.proto";
+
+message CreateGuildRequest {
+  string name = 1;
+  string description = 2;
+  bool is_public = 3;
+  string region = 4;
+}
+
+// CreateGuildResponse returns the seeded channels alongside the guild, so a client
+// never has to follow up with ListChannels to find where to post.
+message CreateGuildResponse {
+  concord.common.v1.Guild guild = 1;
+  repeated concord.common.v1.Channel channels = 2;
+}
+
+message GetGuildRequest { string guild_id = 1; }
+
+message UpdateGuildRequest {
+  string guild_id = 1;
+  google.protobuf.StringValue name = 2;
+  google.protobuf.StringValue description = 3;
+  google.protobuf.BoolValue is_public = 4;
+  google.protobuf.StringValue icon_url = 5;
+  google.protobuf.StringValue banner_url = 6;
+  google.protobuf.StringValue discovery_summary = 7;
+  google.protobuf.StringValue system_channel_id = 8;
+  google.protobuf.StringValue rules_channel_id = 9;
+  google.protobuf.StringValue afk_channel_id = 10;
+}
+
+message DeleteGuildRequest { string guild_id = 1; }
+
+message ListMyGuildsRequest {}
+message ListMyGuildsResponse { repeated concord.common.v1.Guild guilds = 1; }
+
+// GetGuildPreviewRequest takes either an id or a vanity url. Public: it is what a
+// user sees before deciding to join.
+message GetGuildPreviewRequest {
+  string guild_id = 1;
+  string vanity_url = 2;
+}
+message GuildPreview {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string icon_url = 4;
+  string banner_url = 5;
+  int32 member_count = 6;
+  bool is_public = 7;
+  repeated string discovery_tags = 8;
+}
+
+message DiscoverGuildsRequest {
+  string query = 1;
+  repeated string tags = 2;
+  int32 limit = 3;
+  string cursor = 4;
+}
+message DiscoverGuildsResponse {
+  repeated GuildPreview guilds = 1;
+  string next_cursor = 2;
+}
+
+message LeaveGuildRequest { string guild_id = 1; }
+message TransferOwnershipRequest {
+  string guild_id = 1;
+  string new_owner_id = 2;
+}
+
+message ListGuildMembersRequest {
+  string guild_id = 1;
+  int32 limit = 2;
+  string cursor = 3;
+}
+message ListGuildMembersResponse {
+  repeated concord.common.v1.GuildMember members = 1;
+  string next_cursor = 2;
+}
+
+message GetGuildMemberRequest {
+  string guild_id = 1;
+  string user_id = 2;
+}
+
+message KickMemberRequest {
+  string guild_id = 1;
+  string user_id = 2;
+  string reason = 3;
+}
+
+message SetMemberRoleRequest {
+  string guild_id = 1;
+  string user_id = 2;
+  concord.common.v1.Role role = 3;
+}
+
+message SetOwnNicknameRequest {
+  string guild_id = 1;
+  string nickname = 2;
+}
+message SetMemberNicknameRequest {
+  string guild_id = 1;
+  string user_id = 2;
+  string nickname = 3;
+}
+message SetOwnGuildAvatarRequest {
+  string guild_id = 1;
+  string avatar_url = 2;
+}
+
+message BanMemberRequest {
+  string guild_id = 1;
+  string user_id = 2;
+  string reason = 3;
+  int64 duration_seconds = 4;   // 0 = permanent
+}
+message UnbanMemberRequest {
+  string guild_id = 1;
+  string user_id = 2;
+}
+message BanEntry {
+  string user_id = 1;
+  string banned_by = 2;
+  string reason = 3;
+  google.protobuf.Timestamp expires_at = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+message ListBansRequest { string guild_id = 1; }
+message ListBansResponse { repeated BanEntry bans = 1; }
+
+// TimeoutMemberRequest silences a member until a deadline without removing them.
+// This replaces the memberships.banned_until column, which was never enforced.
+message TimeoutMemberRequest {
+  string guild_id = 1;
+  string user_id = 2;
+  int64 duration_seconds = 3;   // 0 = clear the timeout
+  string reason = 4;
+}
+
+message VoiceMuteMemberRequest {
+  string guild_id = 1;
+  string user_id = 2;
+}
+message VoiceUnmuteMemberRequest {
+  string guild_id = 1;
+  string user_id = 2;
+}
+
+message GuildSettings {
+  string who_can_invite = 1;
+  bool require_approval = 2;
+  int32 member_cap = 3;
+  int32 retention_days = 4;
+  bool link_previews_enabled = 5;
+  bool gifs_enabled = 6;
+  bool stickers_enabled = 7;
+  repeated string word_filters = 8;
+}
+message GetGuildSettingsRequest { string guild_id = 1; }
+message UpdateGuildSettingsRequest {
+  string guild_id = 1;
+  GuildSettings settings = 2;
+}
+
+message EmptyResponse {}
+
+service GuildsService {
+  rpc CreateGuild(CreateGuildRequest) returns (CreateGuildResponse) {
+    option (google.api.http) = { post: "/v1/guilds" body: "*" };
+  }
+  rpc GetGuild(GetGuildRequest) returns (concord.common.v1.Guild) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}" };
+  }
+  rpc UpdateGuild(UpdateGuildRequest) returns (concord.common.v1.Guild) {
+    option (google.api.http) = { patch: "/v1/guilds/{guild_id}" body: "*" };
+  }
+  rpc DeleteGuild(DeleteGuildRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/guilds/{guild_id}" };
+  }
+  rpc ListMyGuilds(ListMyGuildsRequest) returns (ListMyGuildsResponse) {
+    option (google.api.http) = { get: "/v1/guilds" };
+  }
+
+  // Public: no authentication, so an invite link can be previewed before joining.
+  rpc GetGuildPreview(GetGuildPreviewRequest) returns (GuildPreview) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/preview" };
+  }
+  // Public: the discovery directory.
+  rpc DiscoverGuilds(DiscoverGuildsRequest) returns (DiscoverGuildsResponse) {
+    option (google.api.http) = { get: "/v1/discovery/guilds" };
+  }
+
+  rpc LeaveGuild(LeaveGuildRequest) returns (EmptyResponse) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/leave" body: "*" };
+  }
+  rpc TransferOwnership(TransferOwnershipRequest) returns (concord.common.v1.Guild) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/owner" body: "*" };
+  }
+
+  rpc ListGuildMembers(ListGuildMembersRequest) returns (ListGuildMembersResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/members" };
+  }
+  rpc GetGuildMember(GetGuildMemberRequest) returns (concord.common.v1.GuildMember) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/members/{user_id}" };
+  }
+  rpc KickMember(KickMemberRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/guilds/{guild_id}/members/{user_id}" };
+  }
+  rpc SetMemberRole(SetMemberRoleRequest) returns (concord.common.v1.GuildMember) {
+    option (google.api.http) = { put: "/v1/guilds/{guild_id}/members/{user_id}/role" body: "*" };
+  }
+  rpc SetOwnNickname(SetOwnNicknameRequest) returns (concord.common.v1.GuildMember) {
+    option (google.api.http) = { put: "/v1/guilds/{guild_id}/members/@me/nickname" body: "*" };
+  }
+  rpc SetMemberNickname(SetMemberNicknameRequest) returns (concord.common.v1.GuildMember) {
+    option (google.api.http) = { put: "/v1/guilds/{guild_id}/members/{user_id}/nickname" body: "*" };
+  }
+  rpc SetOwnGuildAvatar(SetOwnGuildAvatarRequest) returns (concord.common.v1.GuildMember) {
+    option (google.api.http) = { put: "/v1/guilds/{guild_id}/members/@me/avatar" body: "*" };
+  }
+
+  rpc BanMember(BanMemberRequest) returns (EmptyResponse) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/bans/{user_id}" body: "*" };
+  }
+  rpc UnbanMember(UnbanMemberRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/guilds/{guild_id}/bans/{user_id}" };
+  }
+  rpc ListBans(ListBansRequest) returns (ListBansResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/bans" };
+  }
+  rpc TimeoutMember(TimeoutMemberRequest) returns (concord.common.v1.GuildMember) {
+    option (google.api.http) = { put: "/v1/guilds/{guild_id}/members/{user_id}/timeout" body: "*" };
+  }
+  rpc VoiceMuteMember(VoiceMuteMemberRequest) returns (EmptyResponse) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/members/{user_id}/voice-mute" body: "*" };
+  }
+  rpc VoiceUnmuteMember(VoiceUnmuteMemberRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/guilds/{guild_id}/members/{user_id}/voice-mute" };
+  }
+
+  rpc GetGuildSettings(GetGuildSettingsRequest) returns (GuildSettings) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/settings" };
+  }
+  rpc UpdateGuildSettings(UpdateGuildSettingsRequest) returns (GuildSettings) {
+    option (google.api.http) = { patch: "/v1/guilds/{guild_id}/settings" body: "*" };
+  }
+}

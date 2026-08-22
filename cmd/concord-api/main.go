@@ -39,13 +39,14 @@ import (
 	adminv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/admin/v1"
 	authv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/auth/v1"
 	callv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/call/v1"
+	channelsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/channels/v1"
 	chatv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/chat/v1"
 	dmv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/dm/v1"
 	friendsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/friends/v1"
-	membershipv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/membership/v1"
+	guildsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/guilds/v1"
+	invitesv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/invites/v1"
 	pushv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/push/v1"
 	registryv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/registry/v1"
-	roomsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/rooms/v1"
 	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
 	usersv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/users/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/admin"
@@ -55,24 +56,25 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/auth/jwt"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/oauth"
 	"github.com/Alexander-D-Karpov/concord/internal/call"
+	"github.com/Alexander-D-Karpov/concord/internal/channels"
 	"github.com/Alexander-D-Karpov/concord/internal/chat"
 	"github.com/Alexander-D-Karpov/concord/internal/common/config"
 	"github.com/Alexander-D-Karpov/concord/internal/common/logging"
 	"github.com/Alexander-D-Karpov/concord/internal/dm"
 	"github.com/Alexander-D-Karpov/concord/internal/events"
 	"github.com/Alexander-D-Karpov/concord/internal/gateway"
+	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/infra"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/db"
 	"github.com/Alexander-D-Karpov/concord/internal/infra/migrations"
-	"github.com/Alexander-D-Karpov/concord/internal/membership"
+	"github.com/Alexander-D-Karpov/concord/internal/invites"
 	"github.com/Alexander-D-Karpov/concord/internal/middleware"
 	"github.com/Alexander-D-Karpov/concord/internal/observability"
 	"github.com/Alexander-D-Karpov/concord/internal/push"
 	"github.com/Alexander-D-Karpov/concord/internal/ratelimit"
 	"github.com/Alexander-D-Karpov/concord/internal/registry"
 	"github.com/Alexander-D-Karpov/concord/internal/retention"
-	"github.com/Alexander-D-Karpov/concord/internal/rooms"
 	"github.com/Alexander-D-Karpov/concord/internal/social/friends"
 	"github.com/Alexander-D-Karpov/concord/internal/storage"
 	"github.com/Alexander-D-Karpov/concord/internal/stream"
@@ -246,12 +248,16 @@ func run() error {
 	usersService := users.NewService(usersRepo, eventsHub, presenceManager, cfg.Storage.Path, cfg.Storage.URL)
 	usersHandler := users.NewHandler(usersService)
 
-	roomsRepo := rooms.NewRepository(database.Pool)
+	guildsRepo := guilds.NewRepository(database.Pool)
+	channelsRepo := channels.NewRepository(database.Pool)
 	if cacheClient != nil {
-		roomsRepo = rooms.NewRepositoryWithCache(database.Pool, cacheClient)
+		guildsRepo = guilds.NewRepositoryWithCache(database.Pool, cacheClient)
+		channelsRepo = channels.NewRepositoryWithCache(database.Pool, cacheClient)
 	}
-	roomsService := rooms.NewService(roomsRepo, eventsHub, aside)
-	roomsHandler := rooms.NewHandler(roomsService)
+	guildsService := guilds.NewService(guildsRepo, eventsHub, aside)
+	guildsHandler := guilds.NewHandler(guildsService)
+	channelsService := channels.NewService(channelsRepo, eventsHub, aside)
+	channelsHandler := channels.NewHandler(channelsService)
 
 	readTrackingRepo := readtracking.NewRepository(database.Pool)
 	readTrackingSvc := readtracking.NewService(readTrackingRepo, eventsHub)
@@ -260,27 +266,32 @@ func run() error {
 	typingSvc := typing.NewService(typingRepo, eventsHub, usersRepo)
 
 	messagesRepo := chat.NewRepository(database.Pool, snowflakeGen)
-	chatService := chat.NewService(messagesRepo, roomsRepo, eventsHub, aside, slowmodeSvc, mentionParser, editRecorder, editReader)
+	chatService := chat.NewService(messagesRepo, channelsRepo, guildsRepo, eventsHub, aside, slowmodeSvc, mentionParser, editRecorder, editReader)
 	chatHandler := chat.NewHandler(chatService, storageService, readTrackingSvc, typingSvc)
 
-	membershipService := membership.NewService(roomsRepo, eventsHub, aside)
-	membershipHandler := membership.NewHandler(membershipService)
+	invitesRepo := invites.NewRepository(database.Pool)
+	invitesService := invites.NewService(invitesRepo, eventsHub, logger)
+	// guilds and invites need each other: an invite must consult guild permissions
+	// and complete a join, while guilds has no join RPC of its own. The adapter
+	// breaks the import cycle by living here, in the composition root.
+	invitesService.SetGuildGateway(newGuildGateway(guildsService, guildsRepo))
+	invitesHandler := invites.NewHandler(invitesService)
 
 	streamHandler := stream.NewHandler(eventsHub, presenceManager)
 
-	voiceAssignService := voiceassign.NewService(database.Pool, jwtManager, cacheClient, roomsRepo, eventsHub)
+	voiceAssignService := voiceassign.NewService(database.Pool, jwtManager, cacheClient, channelsRepo, eventsHub)
 	if cfg.Voice.SinglePort {
 		// single public UDP port: the room→port hash collapses to that one port
 		voiceAssignService.SetPortCount(1)
 	}
 	voiceAssignService.SetTCPPort(cfg.Voice.TCPPort)
-	membershipService.SetKeyRotator(voiceAssignService)
+	guildsService.SetVoiceEvictor(newGuildVoiceEvictor(channelsRepo, voiceAssignService, logger))
 	if cfg.Voice.Debug {
 		logger.Warn("VOICE_DEBUG is ENABLED: voice-join RPCs skip the room-membership check and " +
 			"the rate-limit bypass token is honored (fast-join + easy stress for the throughput " +
 			"harness). NEVER enable this in production.")
 	}
-	callHandler := call.NewHandler(voiceAssignService, roomsRepo, eventsHub, logger, cfg.Voice.Debug)
+	callHandler := call.NewHandler(voiceAssignService, channelsRepo, guildsRepo, eventsHub, logger, cfg.Voice.Debug)
 	streamHandler.SetVoiceSnapshotSender(
 		call.NewSnapshotter(voiceAssignService, database.Pool, eventsHub, logger),
 	)
@@ -309,9 +320,12 @@ func run() error {
 	friendsHandler := friends.NewHandler(friendsService)
 	friendsService.SetKeyRotator(voiceAssignService)
 
+	// Moderation itself lives in GuildsService; AdminService is now only the audit
+	// trail reader. Both sides of that split share one logger, so a ban recorded by
+	// guilds is immediately readable through admin.
 	auditLogger := audit.NewLogger(database.Pool, logger)
-	adminService := admin.NewService(database.Pool, roomsRepo, eventsHub, logger, auditLogger)
-	adminService.SetVoiceEvictor(voiceAssignService)
+	guildsService.SetAuditLogger(auditLogger)
+	adminService := admin.NewService(guildsService, auditLogger)
 	adminHandler := admin.NewHandler(adminService)
 
 	pushRepo := push.NewRepository(database.Pool)
@@ -411,9 +425,10 @@ func run() error {
 
 	authv1.RegisterAuthServiceServer(grpcServer, authHandler)
 	usersv1.RegisterUsersServiceServer(grpcServer, usersHandler)
-	roomsv1.RegisterRoomsServiceServer(grpcServer, roomsHandler)
+	guildsv1.RegisterGuildsServiceServer(grpcServer, guildsHandler)
+	channelsv1.RegisterChannelsServiceServer(grpcServer, channelsHandler)
 	chatv1.RegisterChatServiceServer(grpcServer, chatHandler)
-	membershipv1.RegisterMembershipServiceServer(grpcServer, membershipHandler)
+	invitesv1.RegisterInvitesServiceServer(grpcServer, invitesHandler)
 	streamv1.RegisterStreamServiceServer(grpcServer, streamHandler)
 	callv1.RegisterCallServiceServer(grpcServer, callHandler)
 	registryv1.RegisterRegistryServiceServer(grpcServer, registryHandler)

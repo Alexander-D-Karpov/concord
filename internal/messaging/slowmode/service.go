@@ -55,7 +55,7 @@ func (s *Service) Get(ctx context.Context, roomID uuid.UUID) (int, error) {
 	}
 	var interval int
 	err := s.pool.QueryRow(ctx,
-		`SELECT COALESCE(slow_mode_interval, 0) FROM rooms WHERE id = $1`, roomID,
+		`SELECT COALESCE(slow_mode_interval, 0) FROM channels WHERE id = $1`, roomID,
 	).Scan(&interval)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
@@ -72,7 +72,7 @@ func (s *Service) Get(ctx context.Context, roomID uuid.UUID) (int, error) {
 // Set updates the room's slow-mode interval (seconds) and invalidates the cached
 // interval so the next Get reflects the change.
 func (s *Service) Set(ctx context.Context, roomID uuid.UUID, interval int32) error {
-	_, err := s.pool.Exec(ctx, `UPDATE rooms SET slow_mode_interval = $2 WHERE id = $1`, roomID, interval)
+	_, err := s.pool.Exec(ctx, `UPDATE channels SET slow_mode_interval = $2 WHERE id = $1`, roomID, interval)
 	if err != nil {
 		return err
 	}

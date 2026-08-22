@@ -130,7 +130,7 @@ func (h *Hub) autoSubscribeUserRooms(ctx context.Context, client *Client, userID
 
 	var roomIDs []string
 	load := func() (interface{}, error) {
-		rows, err := h.pool.Query(ctx, `SELECT room_id FROM memberships WHERE user_id = $1`, userID)
+		rows, err := h.pool.Query(ctx, `SELECT room_id FROM channel_members WHERE user_id = $1`, userID)
 		if err != nil {
 			h.logger.Error("failed to query memberships", zap.String("user_id", userID.String()), zap.Error(err))
 			return nil, err
@@ -172,7 +172,7 @@ func (h *Hub) autoSubscribeUserRooms(ctx context.Context, client *Client, userID
 	}
 
 	if roomIDs == nil {
-		rows, err := h.pool.Query(ctx, `SELECT room_id FROM memberships WHERE user_id = $1`, userID)
+		rows, err := h.pool.Query(ctx, `SELECT room_id FROM channel_members WHERE user_id = $1`, userID)
 		if err != nil {
 			h.logger.Error("failed to query user rooms", zap.String("user_id", userID.String()), zap.Error(err))
 			return

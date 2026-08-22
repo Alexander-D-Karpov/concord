@@ -397,7 +397,7 @@ func (r *Repository) IncrementReplyCount(ctx context.Context, messageID int64) e
 func (r *Repository) GetRoomSlowMode(ctx context.Context, roomID uuid.UUID) (int, error) {
 	var slowMode int
 	err := r.pool.QueryRow(ctx,
-		`SELECT COALESCE(slow_mode_interval, 0) FROM rooms WHERE id = $1`, roomID,
+		`SELECT COALESCE(slow_mode_interval, 0) FROM channels WHERE id = $1`, roomID,
 	).Scan(&slowMode)
 	if err == pgx.ErrNoRows {
 		return 0, errors.NotFound("room not found")

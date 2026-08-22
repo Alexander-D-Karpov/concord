@@ -5,159 +5,58 @@ package concord.admin.v1;
 option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/admin/v1;adminv1";
 
 import "google/api/annotations.proto";
+import "google/protobuf/struct.proto";
 
-message KickRequest {
-  string room_id = 1;
-  string user_id = 2;
-}
-
-message BanRequest {
-  string room_id = 1;
-  string user_id = 2;
-  int64 duration_seconds = 3;
-}
-
-message UnbanRequest {
-  string room_id = 1;
-  string user_id = 2;
-}
-
-message MuteRequest {
-  string room_id = 1;
-  string user_id = 2;
-  bool muted = 3;
-}
-
-message EmptyResponse {}
-
-message BanEntry {
-  string user_id = 1;
-  string banned_by = 2;
-  int64 expires_at = 3; // unix seconds; 0 means permanent
-  int64 created_at = 4;
-}
-
-message ListBansRequest {
-  string room_id = 1;
-}
-
-message ListBansResponse {
-  repeated BanEntry bans = 1;
-}
-
-message MuteEntry {
-  string user_id = 1;
-  string muted_by = 2;
-  int64 created_at = 3;
-}
-
-message ListMutesRequest {
-  string room_id = 1;
-}
-
-message ListMutesResponse {
-  repeated MuteEntry mutes = 1;
-}
-
+// AuditLogEntry is one recorded administrative action.
+//
+// ip_address, user_agent and metadata are part of the message on purpose: the
+// audit_log table has always stored them, and an audit trail whose request
+// context cannot be read back is not an audit trail. metadata is a Struct rather
+// than a map<string,string> because the stored JSONB carries typed values (a ban
+// duration is a number, not the string "3600").
 message AuditLogEntry {
   string id = 1;
   string actor_id = 2;
   string action = 3;
   string target_id = 4;
   string target_type = 5;
-  int64 created_at = 6;
+  int64 created_at = 6;              // unix seconds
+  string guild_id = 7;               // the guild the action was scoped to
+  string ip_address = 8;             // empty when the action had no request context (e.g. CLI)
+  string user_agent = 9;             // empty when unknown
+  google.protobuf.Struct metadata = 10; // action-specific detail; null when none was recorded
 }
 
+// ListAuditLogRequest reads a guild's audit trail, newest first.
+//
+// Every filter is optional and they compose with AND. action and actor_id match
+// exactly; after/before are unix seconds and bound created_at exclusively, so
+// paging a busy log by shrinking `before` is stable in a way offset paging is
+// not.
 message ListAuditLogRequest {
-  string room_id = 1;
-  int32 limit = 2;
+  string guild_id = 1;
+  int32 limit = 2;    // defaults to 50, capped at 200
   int32 offset = 3;
+  string action = 4;  // e.g. "member.ban"; empty matches every action
+  string actor_id = 5; // empty matches every actor
+  int64 after = 6;    // exclusive lower bound on created_at; 0 = unbounded
+  int64 before = 7;   // exclusive upper bound on created_at; 0 = unbounded
 }
 
 message ListAuditLogResponse {
   repeated AuditLogEntry entries = 1;
 }
 
-message RoomSettings {
-  int32 slow_mode_interval = 1;
-  string who_can_invite = 2;         // "member" | "moderator"
-  string who_can_post = 3;           // "member" | "moderator"
-  bool is_private = 4;
-  bool require_approval = 5;          // advisory
-  int32 member_cap = 6;              // 0 = unlimited
-  int32 retention_days = 7;          // 0 = keep forever
-  bool link_previews_enabled = 8;    // advisory
-  bool gifs_enabled = 9;             // advisory
-  bool stickers_enabled = 10;        // advisory
-  repeated string word_filters = 11;
-}
-
-message GetRoomSettingsRequest {
-  string room_id = 1;
-}
-
-message GetRoomSettingsResponse {
-  RoomSettings settings = 1;
-}
-
-message UpdateRoomSettingsRequest {
-  string room_id = 1;
-  RoomSettings settings = 2;
-}
-
-message UpdateRoomSettingsResponse {
-  RoomSettings settings = 1;
-}
-
+// AdminService reads the audit trail, and nothing else.
+//
+// Moderation itself (kick, ban, unban, timeout, voice mute, roles, settings) is
+// owned by concord.guilds.v1.GuildsService. It used to be duplicated here against
+// the flat room model; two independent ban paths is one too many, so this service
+// was reduced to the read side of the record those actions leave behind.
 service AdminService {
-  rpc Kick(KickRequest) returns (EmptyResponse) {
-    option (google.api.http) = {
-      post: "/v1/rooms/{room_id}/kick"
-      body: "*"
-    };
-  }
-  rpc Ban(BanRequest) returns (EmptyResponse) {
-    option (google.api.http) = {
-      post: "/v1/rooms/{room_id}/ban"
-      body: "*"
-    };
-  }
-  rpc Unban(UnbanRequest) returns (EmptyResponse) {
-    option (google.api.http) = {
-      post: "/v1/rooms/{room_id}/unban"
-      body: "*"
-    };
-  }
-  rpc Mute(MuteRequest) returns (EmptyResponse) {
-    option (google.api.http) = {
-      post: "/v1/rooms/{room_id}/mute"
-      body: "*"
-    };
-  }
-  rpc ListBans(ListBansRequest) returns (ListBansResponse) {
-    option (google.api.http) = {
-      get: "/v1/rooms/{room_id}/bans"
-    };
-  }
-  rpc ListMutes(ListMutesRequest) returns (ListMutesResponse) {
-    option (google.api.http) = {
-      get: "/v1/rooms/{room_id}/mutes"
-    };
-  }
   rpc ListAuditLog(ListAuditLogRequest) returns (ListAuditLogResponse) {
     option (google.api.http) = {
-      get: "/v1/rooms/{room_id}/audit"
-    };
-  }
-  rpc GetRoomSettings(GetRoomSettingsRequest) returns (GetRoomSettingsResponse) {
-    option (google.api.http) = {
-      get: "/v1/rooms/{room_id}/settings"
-    };
-  }
-  rpc UpdateRoomSettings(UpdateRoomSettingsRequest) returns (UpdateRoomSettingsResponse) {
-    option (google.api.http) = {
-      put: "/v1/rooms/{room_id}/settings"
-      body: "*"
+      get: "/v1/guilds/{guild_id}/audit-log"
     };
   }
 }

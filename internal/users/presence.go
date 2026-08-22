@@ -192,7 +192,7 @@ func (pm *PresenceManager) broadcastCurrentStatus(ctx context.Context, userID uu
 		pm.hub.BroadcastToUser(friendID.String(), event)
 	}
 
-	query := `SELECT room_id FROM memberships WHERE user_id = $1`
+	query := `SELECT room_id FROM channel_members WHERE user_id = $1`
 	rows, err := pm.repo.pool.Query(ctx, query, userID)
 	if err == nil {
 		defer rows.Close()

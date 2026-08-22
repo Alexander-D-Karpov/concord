@@ -9,14 +9,15 @@ import (
 	adminv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/admin/v1"
 	authv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/auth/v1"
 	callv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/call/v1"
+	channelsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/channels/v1"
 	chatv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/chat/v1"
 	dmv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/dm/v1"
 	featuresv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/features/v1"
 	friendsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/friends/v1"
-	membershipv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/membership/v1"
+	guildsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/guilds/v1"
+	invitesv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/invites/v1"
 	pushv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/push/v1"
 	registryv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/registry/v1"
-	roomsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/rooms/v1"
 	unfurlv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/unfurl/v1"
 	usersv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/users/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/middleware"
@@ -77,9 +78,10 @@ func (g *Gateway) Init(ctx context.Context) error {
 		adminv1.RegisterAdminServiceHandlerFromEndpoint,
 		authv1.RegisterAuthServiceHandlerFromEndpoint,
 		usersv1.RegisterUsersServiceHandlerFromEndpoint,
-		roomsv1.RegisterRoomsServiceHandlerFromEndpoint,
+		guildsv1.RegisterGuildsServiceHandlerFromEndpoint,
+		channelsv1.RegisterChannelsServiceHandlerFromEndpoint,
 		chatv1.RegisterChatServiceHandlerFromEndpoint,
-		membershipv1.RegisterMembershipServiceHandlerFromEndpoint,
+		invitesv1.RegisterInvitesServiceHandlerFromEndpoint,
 		callv1.RegisterCallServiceHandlerFromEndpoint,
 		registryv1.RegisterRegistryServiceHandlerFromEndpoint,
 		friendsv1.RegisterFriendsServiceHandlerFromEndpoint,

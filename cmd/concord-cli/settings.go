@@ -30,7 +30,7 @@ func settingsGetCmd() *cobra.Command {
 				return fmt.Errorf("invalid --room (want a UUID)")
 			}
 			return withDB(func(ctx context.Context, _ *config.Config, pool *pgxpool.Pool, c *cache.Cache) error {
-				s, err := roomsRepo(pool, c).GetSettings(ctx, roomID)
+				s, err := guildsRepo(pool, c).GetSettings(ctx, roomID)
 				if err != nil {
 					return err
 				}
@@ -64,7 +64,7 @@ func settingsSetCmd() *cobra.Command {
 				return fmt.Errorf("--json is required")
 			}
 			return withDB(func(ctx context.Context, _ *config.Config, pool *pgxpool.Pool, c *cache.Cache) error {
-				repo := roomsRepo(pool, c)
+				repo := guildsRepo(pool, c)
 				cur, err := repo.GetSettings(ctx, roomID)
 				if err != nil {
 					return err
@@ -76,13 +76,10 @@ func settingsSetCmd() *cobra.Command {
 				if cur.WhoCanInvite != "member" && cur.WhoCanInvite != "moderator" {
 					return fmt.Errorf("WhoCanInvite must be 'member' or 'moderator'")
 				}
-				if cur.WhoCanPost != "member" && cur.WhoCanPost != "moderator" {
-					return fmt.Errorf("WhoCanPost must be 'member' or 'moderator'")
-				}
-				// Clamp negatives (mirrors the admin service, which the CLI bypasses).
-				if cur.SlowModeInterval < 0 {
-					cur.SlowModeInterval = 0
-				}
+				// WhoCanPost and SlowModeInterval are deliberately absent: posting
+				// policy is a channel permission overwrite now, and slow mode is a
+				// per-channel column, so neither belongs in guild settings.
+				// Clamp negatives (the CLI bypasses the service that would do it).
 				if cur.MemberCap < 0 {
 					cur.MemberCap = 0
 				}

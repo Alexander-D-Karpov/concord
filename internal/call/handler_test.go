@@ -11,20 +11,29 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// fakeMemberChecker stands in for the rooms repository so the voice-access gate can
-// be exercised without a database, and records whether the membership check ran.
+// fakeMemberChecker stands in for the channels and guilds repositories so the
+// voice-access gate can be exercised without a database, and records whether the
+// membership check ran. It satisfies both channelAccess and guildAccess: the gate
+// needs a channel question (membership) and a guild question (bans), and keeping
+// one fake makes the interaction between them visible in one place.
 type fakeMemberChecker struct {
 	member bool
 	banned bool
 	calls  int
 }
 
-func (f *fakeMemberChecker) IsMember(ctx context.Context, roomID, userID uuid.UUID) (bool, error) {
+func (f *fakeMemberChecker) IsMember(ctx context.Context, channelID, userID uuid.UUID) (bool, error) {
 	f.calls++
 	return f.member, nil
 }
 
-func (f *fakeMemberChecker) IsBanned(ctx context.Context, roomID, userID uuid.UUID) (bool, error) {
+// GuildIDFor returns a stable synthetic guild so the ban lookup has something to
+// key on; the gate only cares that the hop happens.
+func (f *fakeMemberChecker) GuildIDFor(ctx context.Context, channelID uuid.UUID) (uuid.UUID, error) {
+	return uuid.NameSpaceURL, nil
+}
+
+func (f *fakeMemberChecker) IsBanned(ctx context.Context, guildID, userID uuid.UUID) (bool, error) {
 	return f.banned, nil
 }
 
@@ -34,7 +43,7 @@ func authedCtx(userID string) context.Context {
 
 func newTestHandler(debug, member bool) (*Handler, *fakeMemberChecker) {
 	fake := &fakeMemberChecker{member: member}
-	return &Handler{roomsRepo: fake, logger: zap.NewNop(), debug: debug}, fake
+	return &Handler{channels: fake, guilds: fake, logger: zap.NewNop(), debug: debug}, fake
 }
 
 // Prod safety: with VOICE_DEBUG off, a non-member must be rejected. This is the gate

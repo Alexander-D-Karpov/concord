@@ -29,12 +29,18 @@ const (
 // (login/register/refresh, reflection, health). A method absent from this map is
 // authenticated; forgetting to add a genuinely public RPC causes 401s.
 var publicMethods = map[string]bool{
-	"/concord.auth.v1.AuthService/ListAuthMethods":              true,
-	"/concord.auth.v1.AuthService/LoginPassword":                true,
-	"/concord.auth.v1.AuthService/LoginOAuth":                   true,
-	"/concord.auth.v1.AuthService/OAuthBegin":                   true,
-	"/concord.auth.v1.AuthService/Refresh":                      true,
-	"/concord.auth.v1.AuthService/Register":                     true,
+	"/concord.auth.v1.AuthService/ListAuthMethods": true,
+	"/concord.auth.v1.AuthService/LoginPassword":   true,
+	"/concord.auth.v1.AuthService/LoginOAuth":      true,
+	"/concord.auth.v1.AuthService/OAuthBegin":      true,
+	"/concord.auth.v1.AuthService/Refresh":         true,
+	"/concord.auth.v1.AuthService/Register":        true,
+	// Guild discovery and invite previews must work before the visitor has an
+	// account, otherwise an invite link is undecipherable until after signup.
+	// These three deliberately expose only non-sensitive fields.
+	"/concord.guilds.v1.GuildsService/GetGuildPreview":          true,
+	"/concord.guilds.v1.GuildsService/DiscoverGuilds":           true,
+	"/concord.invites.v1.InvitesService/GetInvite":              true,
 	"/grpc.reflection.v1.ServerReflection/ServerReflectionInfo": true,
 	"/grpc.health.v1.Health/Check":                              true,
 	"/grpc.health.v1.Health/Watch":                              true,

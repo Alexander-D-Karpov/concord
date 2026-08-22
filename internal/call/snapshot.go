@@ -128,7 +128,7 @@ func (s *Snapshotter) userScopes(ctx context.Context, userID uuid.UUID) ([]scope
 	scopes := make([]scope, 0, 16)
 
 	rows, err := s.pool.Query(ctx,
-		`SELECT room_id FROM memberships WHERE user_id = $1 LIMIT $2`,
+		`SELECT room_id FROM channel_members WHERE user_id = $1 LIMIT $2`,
 		userID, snapshotScopeLimit)
 	if err != nil {
 		return nil, err

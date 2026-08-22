@@ -7,7 +7,6 @@ option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1;
 import "google/protobuf/timestamp.proto";
 import "common/v1/types.proto";
 import "friends/v1/friends.proto";
-import "membership/v1/membership.proto";
 import "dm/v1/dm.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
@@ -59,16 +58,16 @@ message MessageUnpinned {
 }
 
 message MemberJoined {
-  concord.common.v1.Member member = 1;
+  concord.common.v1.GuildMember member = 1;
 }
 
 message MemberRemoved {
-  string room_id = 1;
+  string guild_id = 1;
   string user_id = 2;
 }
 
 message MemberNicknameChanged {
-  string room_id = 1;
+  string guild_id = 1;
   string user_id = 2;
   string new_nickname = 3;
 }
@@ -114,12 +113,36 @@ message VoiceStateChanged {
   reserved "speaking";
 }
 
-message RoomUpdated {
-  concord.common.v1.Room room = 1;
+message GuildCreated {
+  concord.common.v1.Guild guild = 1;
+}
+
+message GuildUpdated {
+  concord.common.v1.Guild guild = 1;
+}
+
+message GuildDeleted {
+  string guild_id = 1;
+  string deleted_by = 2;
+}
+
+message ChannelCreated {
+  concord.common.v1.Channel channel = 1;
+}
+
+message ChannelUpdated {
+  concord.common.v1.Channel channel = 1;
+}
+
+// ChannelReordered carries the guild's full channel list after a batch move, so a
+// client applies one authoritative ordering rather than reconciling N moves.
+message ChannelReordered {
+  string guild_id = 1;
+  repeated concord.common.v1.Channel channels = 2;
 }
 
 message RoleChanged {
-  string room_id = 1;
+  string guild_id = 1;
   string user_id = 2;
   concord.common.v1.Role new_role = 3;
 }
@@ -162,9 +185,10 @@ message FriendRequestUpdated {
   concord.friends.v1.FriendRequest request = 1;
 }
 
-message RoomDeleted {
-  string room_id = 1;
-  string deleted_by = 2;
+message ChannelDeleted {
+  string channel_id = 1;
+  string guild_id = 2;
+  string deleted_by = 3;
 }
 
 message FriendRemoved {
@@ -188,19 +212,21 @@ message ProfileUpdated {
   string bio = 5;
 }
 
-message RoomInviteReceived {
-  string room_id = 1;
-  string room_name = 2;
-  string invited_by = 3;
-  string inviter_display_name = 4;
+message InviteReceived {
+  string code = 1;
+  string guild_id = 2;
+  string guild_name = 3;
+  string invited_by = 4;
+  string inviter_display_name = 5;
 }
 
-message RoomInviteCreated {
-  membership.v1.RoomInvite invite = 1;
+message InviteCreated {
+  concord.common.v1.Invite invite = 1;
 }
 
-message RoomInviteUpdated {
-  membership.v1.RoomInvite invite = 1;
+message InviteRevoked {
+  string code = 1;
+  string guild_id = 2;
 }
 
 message DMMessageCreated {
@@ -290,10 +316,15 @@ message ServerEvent {
     DMMessageEdited dm_message_edited = 26;
     DMMessageDeleted dm_message_deleted = 27;
     VoiceStateChanged voice_state_changed = 30;
-    RoomUpdated room_updated = 40;
+    ChannelUpdated channel_updated = 40;
     RoleChanged role_changed = 41;
-    RoomDeleted room_deleted = 42;
-    RoomInviteReceived room_invite_received = 43;
+    ChannelDeleted channel_deleted = 42;
+    InviteReceived invite_received = 43;
+    GuildCreated guild_created = 44;
+    GuildUpdated guild_updated = 45;
+    GuildDeleted guild_deleted = 46;
+    ChannelCreated channel_created = 47;
+    ChannelReordered channel_reordered = 48;
     UserStatusChanged user_status_changed = 50;
     ProfileUpdated profile_updated = 51;
     VoiceUserJoined voice_user_joined = 60;
@@ -306,8 +337,8 @@ message ServerEvent {
     FriendRemoved friend_removed = 72;
     UserBlocked user_blocked = 73;
     UserUnblocked user_unblocked = 74;
-    RoomInviteCreated room_invite_created = 80;
-    RoomInviteUpdated room_invite_updated = 81;
+    InviteCreated invite_created = 80;
+    InviteRevoked invite_revoked = 81;
     TypingStarted typing_started = 90;
     TypingStopped typing_stopped = 91;
     MessageRead message_read = 92;

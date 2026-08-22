@@ -328,7 +328,7 @@ func (r *Repository) LoadMessageForBookmark(ctx context.Context, userID uuid.UUI
 	err := r.pool.QueryRow(ctx,
 		`SELECT m.room_id, m.content, m.author_id, m.created_at
 		   FROM messages m
-		   JOIN memberships mem ON mem.room_id = m.room_id AND mem.user_id = $1
+		   JOIN channel_members mem ON mem.room_id = m.room_id AND mem.user_id = $1
 		  WHERE m.id = $2 AND m.deleted_at IS NULL`,
 		userID, messageID,
 	).Scan(&snap.RoomID, &snap.Content, &snap.AuthorID, &snap.CreatedAt)
@@ -833,7 +833,7 @@ func (r *Repository) ListChannelMedia(ctx context.Context, roomID, channelID *uu
 
 // SetSlowMode sets a room's slow-mode interval (seconds); 0 disables slow mode.
 func (r *Repository) SetSlowMode(ctx context.Context, roomID uuid.UUID, interval int32) error {
-	_, err := r.pool.Exec(ctx, `UPDATE rooms SET slow_mode_interval = $2 WHERE id = $1`, roomID, interval)
+	_, err := r.pool.Exec(ctx, `UPDATE channels SET slow_mode_interval = $2 WHERE id = $1`, roomID, interval)
 	return err
 }
 
@@ -922,6 +922,6 @@ func (r *Repository) BeginTx(ctx context.Context) (pgx.Tx, error) {
 func (r *Repository) GetRoomSlowMode(ctx context.Context, roomID uuid.UUID) (int, error) {
 	var interval int
 	err := r.pool.QueryRow(ctx,
-		`SELECT COALESCE(slow_mode_interval, 0) FROM rooms WHERE id = $1`, roomID).Scan(&interval)
+		`SELECT COALESCE(slow_mode_interval, 0) FROM channels WHERE id = $1`, roomID).Scan(&interval)
 	return interval, err
 }

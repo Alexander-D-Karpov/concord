@@ -6,14 +6,14 @@ import (
 	"time"
 
 	authv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/auth/v1"
-	roomsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/rooms/v1"
+	guildsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/guilds/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/auth"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/jwt"
 	"github.com/Alexander-D-Karpov/concord/internal/common/config"
 	"github.com/Alexander-D-Karpov/concord/internal/common/logging"
 	"github.com/Alexander-D-Karpov/concord/internal/events"
-	"github.com/Alexander-D-Karpov/concord/internal/rooms"
+	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/users"
 	"github.com/Alexander-D-Karpov/concord/tests/testutil"
 	"github.com/google/uuid"
@@ -69,7 +69,7 @@ func TestAuthAPI(t *testing.T) {
 	})
 }
 
-func TestRoomsAPI(t *testing.T) {
+func TestGuildsAPI(t *testing.T) {
 	database := testutil.GetDB(t)
 	aside := testutil.GetAside(t)
 
@@ -77,33 +77,35 @@ func TestRoomsAPI(t *testing.T) {
 	eventsHub := events.NewHub(logger, database.Pool, aside)
 
 	usersRepo := users.NewRepository(database.Pool)
-	roomsRepo := rooms.NewRepository(database.Pool)
+	guildsRepo := guilds.NewRepository(database.Pool)
 
 	user := &users.User{
 		ID:          uuid.New(),
-		Handle:      uniqueHandle("roomapitest"),
-		DisplayName: "Room API Test",
+		Handle:      uniqueHandle("guildapitest"),
+		DisplayName: "Guild API Test",
 	}
 	require.NoError(t, usersRepo.Create(context.Background(), user))
 
-	roomsService := rooms.NewService(roomsRepo, eventsHub, aside)
-	handler := rooms.NewHandler(roomsService)
+	guildsService := guilds.NewService(guildsRepo, eventsHub, aside)
+	handler := guilds.NewHandler(guildsService)
 
 	ctx := interceptor.ContextWithAuth(context.Background(), user.ID.String(), user.Handle, nil)
 
-	t.Run("CreateRoom", func(t *testing.T) {
-		room, err := handler.CreateRoom(ctx, &roomsv1.CreateRoomRequest{Name: "API Test Room"})
+	t.Run("CreateGuild", func(t *testing.T) {
+		resp, err := handler.CreateGuild(ctx, &guildsv1.CreateGuildRequest{Name: "API Test Guild"})
 		require.NoError(t, err)
-		assert.NotEmpty(t, room.Id)
-		assert.Equal(t, "API Test Room", room.Name)
+		require.NotNil(t, resp.Guild)
+		assert.NotEmpty(t, resp.Guild.Id)
+		assert.Equal(t, "API Test Guild", resp.Guild.Name)
+		assert.Equal(t, user.ID.String(), resp.Guild.OwnerId)
 	})
 
-	t.Run("ListRooms", func(t *testing.T) {
-		_, err := handler.CreateRoom(ctx, &roomsv1.CreateRoomRequest{Name: "List Test Room"})
+	t.Run("ListMyGuilds", func(t *testing.T) {
+		_, err := handler.CreateGuild(ctx, &guildsv1.CreateGuildRequest{Name: "List Test Guild"})
 		require.NoError(t, err)
 
-		resp, err := handler.ListRoomsForUser(ctx, &roomsv1.ListRoomsForUserRequest{})
+		resp, err := handler.ListMyGuilds(ctx, &guildsv1.ListMyGuildsRequest{})
 		require.NoError(t, err)
-		assert.GreaterOrEqual(t, len(resp.Rooms), 1)
+		assert.GreaterOrEqual(t, len(resp.Guilds), 1)
 	})
 }

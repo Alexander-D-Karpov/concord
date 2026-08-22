@@ -9,28 +9,35 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
 	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
 	"github.com/Alexander-D-Karpov/concord/internal/events"
-	"github.com/Alexander-D-Karpov/concord/internal/rooms"
 	"github.com/Alexander-D-Karpov/concord/internal/voiceassign"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// memberChecker is the narrow slice of the rooms repository the voice gate needs.
-// Depending on the interface (not the concrete *rooms.Repository) keeps the access
-// check unit-testable without a database.
-type memberChecker interface {
-	IsMember(ctx context.Context, roomID, userID uuid.UUID) (bool, error)
-	IsBanned(ctx context.Context, roomID, userID uuid.UUID) (bool, error)
+// channelAccess is the narrow slice of the channels repository the voice gate
+// needs. Depending on an interface rather than the concrete repository keeps the
+// access check unit-testable without a database.
+type channelAccess interface {
+	IsMember(ctx context.Context, channelID, userID uuid.UUID) (bool, error)
+	GuildIDFor(ctx context.Context, channelID uuid.UUID) (uuid.UUID, error)
+}
+
+// guildAccess is the guild-scoped half of the gate. Bans live on the guild, not
+// the channel, so refusing a banned user requires resolving the channel's guild
+// first -- which is why this is a second interface rather than two methods on one.
+type guildAccess interface {
+	IsBanned(ctx context.Context, guildID, userID uuid.UUID) (bool, error)
 }
 
 // Handler is the CallService gRPC server. It owns no state beyond its
 // dependencies: voice work is delegated to voiceAssign, membership checks to
-// roomsRepo, and client fan-out events to hub.
+// channels/guilds, and client fan-out events to hub.
 type Handler struct {
 	callv1.UnimplementedCallServiceServer
 	voiceAssign *voiceassign.Service
-	roomsRepo   memberChecker
+	channels    channelAccess
+	guilds      guildAccess
 	hub         *events.Hub
 	logger      *zap.Logger
 	// debug enables the VOICE_DEBUG fast-join path: voice RPCs require only an
@@ -43,10 +50,11 @@ type Handler struct {
 // NewHandler wires the CallService handler. debug comes from VOICE_DEBUG and,
 // when true, opens the membership-check bypass in requireVoiceAccess; it must be
 // false in production.
-func NewHandler(va *voiceassign.Service, rr *rooms.Repository, hub *events.Hub, logger *zap.Logger, debug bool) *Handler {
+func NewHandler(va *voiceassign.Service, ch channelAccess, gl guildAccess, hub *events.Hub, logger *zap.Logger, debug bool) *Handler {
 	return &Handler{
 		voiceAssign: va,
-		roomsRepo:   rr,
+		channels:    ch,
+		guilds:      gl,
 		hub:         hub,
 		logger:      logger,
 		debug:       debug,
@@ -106,21 +114,26 @@ func (h *Handler) requireMember(ctx context.Context, roomID string) (string, err
 		return "", errors.ToGRPCError(errors.BadRequest("invalid user id"))
 	}
 
-	isMember, err := h.roomsRepo.IsMember(ctx, roomUUID, userUUID)
+	isMember, err := h.channels.IsMember(ctx, roomUUID, userUUID)
 	if err != nil {
 		return "", errors.ToGRPCError(errors.Internal("failed to check membership", err))
 	}
 	if !isMember {
-		return "", errors.ToGRPCError(errors.Forbidden("not a member of this room"))
+		return "", errors.ToGRPCError(errors.Forbidden("not a member of this channel"))
 	}
 
-	// A banned user is refused voice even if a membership row still exists.
-	banned, err := h.roomsRepo.IsBanned(ctx, roomUUID, userUUID)
+	// A banned user is refused voice even if membership still resolves. Bans are
+	// guild-scoped, so the channel's guild has to be resolved to ask the question.
+	guildID, err := h.channels.GuildIDFor(ctx, roomUUID)
+	if err != nil {
+		return "", errors.ToGRPCError(errors.Internal("failed to resolve channel guild", err))
+	}
+	banned, err := h.guilds.IsBanned(ctx, guildID, userUUID)
 	if err != nil {
 		return "", errors.ToGRPCError(errors.Internal("failed to check ban status", err))
 	}
 	if banned {
-		return "", errors.ToGRPCError(errors.Forbidden("you are banned from this room"))
+		return "", errors.ToGRPCError(errors.Forbidden("you are banned from this guild"))
 	}
 
 	return userID, nil

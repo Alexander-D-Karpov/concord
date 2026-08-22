@@ -34,29 +34,89 @@ message AvatarEntry {
   google.protobuf.Timestamp created_at = 6;
 }
 
-message Room {
-  string id = 1;
-  string name = 2;
-  string created_by = 3;
-  string voice_server_id = 4;
-  string region = 5;
-  google.protobuf.Timestamp created_at = 6;
-  string description = 7;
-  bool is_private = 8;
-  int32 slow_mode_interval = 9;
-  string category_id = 10;
-  int32 position = 11;
-  bool archived = 12;
+// ChannelType distinguishes what a channel is for. A category is itself a channel
+// (type CATEGORY, parent_id unset) so permission overwrites have a single target
+// table and a single inheritance path.
+enum ChannelType {
+  CHANNEL_TYPE_TEXT = 0;
+  CHANNEL_TYPE_VOICE = 1;
+  CHANNEL_TYPE_ANNOUNCEMENT = 2;
+  CHANNEL_TYPE_STAGE = 3;
+  CHANNEL_TYPE_CATEGORY = 4;
+  CHANNEL_TYPE_FORUM = 5;
 }
 
-message Member {
-  string user_id = 1;
-  string room_id = 2;
+// Guild is a server: the container that owns channels, members, roles and
+// moderation state.
+message Guild {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string owner_id = 4;
+  string region = 5;
+  string icon_url = 6;
+  string banner_url = 7;
+  string splash_url = 8;
+  bool is_public = 9;
+  string vanity_url = 10;
+  string discovery_summary = 11;
+  repeated string discovery_tags = 12;
+  int32 member_count = 13;
+  string system_channel_id = 14;
+  string rules_channel_id = 15;
+  string afk_channel_id = 16;
+  int32 afk_timeout_secs = 17;
+  google.protobuf.Timestamp created_at = 18;
+}
+
+// Channel is a single text or voice space inside a guild.
+message Channel {
+  string id = 1;
+  string guild_id = 2;
+  string name = 3;
+  ChannelType type = 4;
+  string topic = 5;
+  int32 position = 6;
+  string parent_id = 7;         // owning category, empty when top-level
+  bool nsfw = 8;
+  bool archived = 9;
+  int32 slow_mode_interval = 10;
+  string created_by = 11;
+  google.protobuf.Timestamp created_at = 12;
+
+  // Voice-only. voice_server_id is the assigned media server.
+  string voice_server_id = 20;
+  string region = 21;
+  int32 bitrate = 22;
+  int32 user_limit = 23;
+}
+
+// GuildMember is a user's membership of a guild. Membership is guild-level;
+// per-channel access is derived from permission overwrites.
+message GuildMember {
+  string guild_id = 1;
+  string user_id = 2;
   Role role = 3;
-  google.protobuf.Timestamp joined_at = 4;
-  string nickname = 5;
-  string status = 6;
-  int64 last_read_message_id = 7;
+  string nickname = 4;
+  string avatar_url = 5;        // per-guild avatar, overrides the account avatar
+  google.protobuf.Timestamp joined_at = 6;
+  google.protobuf.Timestamp timeout_until = 7;
+  string status = 8;
+}
+
+// Invite is a join code for a guild. target_user_id set means the invite is
+// addressed to one user (the inbox flow); unset means an open link.
+message Invite {
+  string code = 1;
+  string guild_id = 2;
+  string channel_id = 3;        // landing channel
+  string inviter_id = 4;
+  string target_user_id = 5;
+  int32 max_uses = 6;           // 0 = unlimited
+  int32 uses = 7;
+  google.protobuf.Timestamp expires_at = 8;
+  bool is_vanity = 9;
+  google.protobuf.Timestamp created_at = 10;
 }
 
 message VoiceServer {

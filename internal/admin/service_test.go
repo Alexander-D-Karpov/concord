@@ -3,90 +3,164 @@ package admin
 import (
 	"context"
 	"testing"
+	"time"
 
+	adminv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/admin/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/audit"
-	"github.com/Alexander-D-Karpov/concord/internal/events"
-	"github.com/Alexander-D-Karpov/concord/internal/rooms"
+	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
+	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/testutil"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
-func newAdminTestService(t *testing.T) (*Service, *rooms.Repository, *audit.Logger, uuid.UUID, uuid.UUID) {
+// newAuditTestService wires the real guilds service as the authorizer, so the
+// test pins the actual rank check rather than a fake's idea of one. It returns
+// the admin service, a moderator-authenticated context, the guild, and the actor
+// whose entries were seeded.
+func newAuditTestService(t *testing.T) (*Service, context.Context, uuid.UUID, uuid.UUID) {
 	t.Helper()
 	pool := testutil.Pool(t)
-	roomsRepo := rooms.NewRepository(pool)
-	hub := events.NewHub(zap.NewNop(), pool, nil)
+
+	guildsSvc := guilds.NewService(guilds.NewRepository(pool), nil, nil)
 	auditLogger := audit.NewLogger(pool, zap.NewNop())
-	svc := NewService(pool, roomsRepo, hub, zap.NewNop(), auditLogger)
+	svc := NewService(guildsSvc, auditLogger)
 
-	admin := testutil.SeedUser(t, pool, "admin-"+uuid.NewString()[:8])
-	room := testutil.SeedRoom(t, pool, admin, 0)
-	testutil.SeedMembership(t, pool, room, admin, "admin")
-	return svc, roomsRepo, auditLogger, room, admin
+	owner := testutil.SeedUser(t, pool, "owner-"+uuid.NewString()[:8])
+	guild := testutil.SeedGuild(t, pool, owner)
+	testutil.SeedGuildMembership(t, pool, guild, owner, guilds.RoleAdmin)
+
+	ctx := interceptor.ContextWithAuth(context.Background(), owner.String(), "owner", nil)
+	return svc, ctx, guild, owner
 }
 
-// TestBanUnbanAndAudit checks the full ban lifecycle through the admin service:
-// banning marks the user banned and writes an audit record; unbanning clears the
-// ban and writes another; ListBans reflects the current state.
-func TestBanUnbanAndAudit(t *testing.T) {
-	svc, roomsRepo, auditLogger, room, admin := newAdminTestService(t)
-	ctx := context.Background()
-	target := testutil.SeedUser(t, testutil.Pool(t), "banme-"+uuid.NewString()[:8])
-
-	if err := svc.BanUser(ctx, admin.String(), room.String(), target.String(), 0); err != nil {
-		t.Fatalf("BanUser: %v", err)
-	}
-	if banned, _ := roomsRepo.IsBanned(ctx, room, target); !banned {
-		t.Fatal("expected user to be banned")
-	}
-
-	bans, err := svc.ListBans(ctx, admin.String(), room.String())
-	if err != nil {
-		t.Fatalf("ListBans: %v", err)
-	}
-	if len(bans) != 1 || bans[0].UserID != target {
-		t.Fatalf("expected one ban for target, got %+v", bans)
-	}
-
-	if err := svc.Unban(ctx, admin.String(), room.String(), target.String()); err != nil {
-		t.Fatalf("Unban: %v", err)
-	}
-	if banned, _ := roomsRepo.IsBanned(ctx, room, target); banned {
-		t.Fatal("expected user to be unbanned")
-	}
-
-	// Both the ban and the unban should be in the audit log for this room.
-	events, err := auditLogger.List(ctx, room.String(), 50, 0)
-	if err != nil {
-		t.Fatalf("audit List: %v", err)
-	}
-	var sawBan, sawUnban bool
-	for _, e := range events {
-		switch e.Action {
-		case "user.ban":
-			sawBan = true
-		case "user.unban":
-			sawUnban = true
-		}
-	}
-	if !sawBan || !sawUnban {
-		t.Errorf("expected ban and unban audit records, got sawBan=%v sawUnban=%v", sawBan, sawUnban)
-	}
-}
-
-// TestModerationRequiresPermission verifies a non-admin caller is refused.
-func TestModerationRequiresPermission(t *testing.T) {
-	svc, _, _, room, _ := newAdminTestService(t)
-	ctx := context.Background()
+// TestListAuditLogFilters checks that each wire filter reaches the query and
+// that the previously-dropped context fields come back out.
+func TestListAuditLogFilters(t *testing.T) {
+	svc, ctx, guild, owner := newAuditTestService(t)
 	pool := testutil.Pool(t)
-	stranger := testutil.SeedUser(t, pool, "stranger-"+uuid.NewString()[:8])
-	target := testutil.SeedUser(t, pool, "victim-"+uuid.NewString()[:8])
+	al := audit.NewLogger(pool, zap.NewNop())
+	other := testutil.SeedUser(t, pool, "other-"+uuid.NewString()[:8])
 
-	if err := svc.BanUser(ctx, stranger.String(), room.String(), target.String(), 0); err == nil {
-		t.Fatal("expected non-admin ban to be refused")
+	if err := al.Log(ctx, audit.Event{
+		GuildID: guild.String(), UserID: owner.String(), Action: guilds.AuditMemberBan,
+		ResourceID: "victim", ResourceType: "user",
+		IPAddress: "198.51.100.4", UserAgent: "grpc-go/test",
+		Metadata: map[string]interface{}{"reason": "spam"},
+	}); err != nil {
+		t.Fatalf("seed ban entry: %v", err)
 	}
-	if err := svc.Unban(ctx, stranger.String(), room.String(), target.String()); err == nil {
-		t.Fatal("expected non-admin unban to be refused")
+	if err := al.Log(ctx, audit.Event{
+		GuildID: guild.String(), UserID: other.String(), Action: guilds.AuditMemberKick,
+		ResourceID: "victim", ResourceType: "user",
+	}); err != nil {
+		t.Fatalf("seed kick entry: %v", err)
+	}
+
+	all, err := svc.ListAuditLog(ctx, guild.String(), audit.Filter{})
+	if err != nil {
+		t.Fatalf("ListAuditLog: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(all))
+	}
+
+	byAction, err := svc.ListAuditLog(ctx, guild.String(), audit.Filter{Action: guilds.AuditMemberBan})
+	if err != nil {
+		t.Fatalf("ListAuditLog by action: %v", err)
+	}
+	if len(byAction) != 1 {
+		t.Fatalf("expected 1 ban entry, got %d", len(byAction))
+	}
+	// The fields the old proto dropped on the floor must survive the round-trip.
+	if byAction[0].IPAddress != "198.51.100.4" || byAction[0].UserAgent != "grpc-go/test" {
+		t.Errorf("expected request context surfaced, got ip=%q ua=%q", byAction[0].IPAddress, byAction[0].UserAgent)
+	}
+	if byAction[0].Metadata["reason"] != "spam" {
+		t.Errorf("expected metadata surfaced, got %v", byAction[0].Metadata)
+	}
+
+	byActor, err := svc.ListAuditLog(ctx, guild.String(), audit.Filter{ActorID: other.String()})
+	if err != nil {
+		t.Fatalf("ListAuditLog by actor: %v", err)
+	}
+	if len(byActor) != 1 || byActor[0].Action != guilds.AuditMemberKick {
+		t.Errorf("expected only the other actor's kick, got %+v", byActor)
+	}
+
+	future := time.Now().Add(time.Hour)
+	if entries, err := svc.ListAuditLog(ctx, guild.String(), audit.Filter{After: &future}); err != nil {
+		t.Fatalf("ListAuditLog by time: %v", err)
+	} else if len(entries) != 0 {
+		t.Errorf("expected no entries after a future bound, got %d", len(entries))
+	}
+}
+
+// TestListAuditLogRequiresModerator verifies the read is gated on guild rank, and
+// that a non-member is refused rather than told whether the guild exists.
+func TestListAuditLogRequiresModerator(t *testing.T) {
+	svc, _, guild, _ := newAuditTestService(t)
+	pool := testutil.Pool(t)
+
+	stranger := testutil.SeedUser(t, pool, "stranger-"+uuid.NewString()[:8])
+	strangerCtx := interceptor.ContextWithAuth(context.Background(), stranger.String(), "stranger", nil)
+	if _, err := svc.ListAuditLog(strangerCtx, guild.String(), audit.Filter{}); err == nil {
+		t.Error("expected a non-member audit read to be refused")
+	}
+
+	plain := testutil.SeedUser(t, pool, "plain-"+uuid.NewString()[:8])
+	testutil.SeedGuildMembership(t, pool, guild, plain, guilds.RoleMember)
+	plainCtx := interceptor.ContextWithAuth(context.Background(), plain.String(), "plain", nil)
+	if _, err := svc.ListAuditLog(plainCtx, guild.String(), audit.Filter{}); err == nil {
+		t.Error("expected an ordinary member's audit read to be refused")
+	}
+
+	if _, err := svc.ListAuditLog(context.Background(), guild.String(), audit.Filter{}); err == nil {
+		t.Error("expected an unauthenticated audit read to be refused")
+	}
+}
+
+// TestListAuditLogHandlerWirePath drives the gRPC handler, covering the proto
+// mapping (metadata as a Struct, the unix time bounds) that the service-level
+// tests do not.
+func TestListAuditLogHandlerWirePath(t *testing.T) {
+	svc, ctx, guild, owner := newAuditTestService(t)
+	h := NewHandler(svc)
+
+	if err := audit.NewLogger(testutil.Pool(t), zap.NewNop()).Log(ctx, audit.Event{
+		GuildID: guild.String(), UserID: owner.String(), Action: guilds.AuditMemberBan,
+		ResourceID: "victim", ResourceType: "user",
+		Metadata: map[string]interface{}{"duration_seconds": float64(3600)},
+	}); err != nil {
+		t.Fatalf("seed entry: %v", err)
+	}
+
+	resp, err := h.ListAuditLog(ctx, &adminv1.ListAuditLogRequest{GuildId: guild.String()})
+	if err != nil {
+		t.Fatalf("ListAuditLog handler: %v", err)
+	}
+	if len(resp.Entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(resp.Entries))
+	}
+	e := resp.Entries[0]
+	if e.GuildId != guild.String() || e.ActorId != owner.String() || e.Action != guilds.AuditMemberBan {
+		t.Errorf("entry did not map through: %+v", e)
+	}
+	if e.Metadata == nil || e.Metadata.Fields["duration_seconds"].GetNumberValue() != 3600 {
+		t.Errorf("expected metadata carried as a Struct, got %v", e.Metadata)
+	}
+	if e.CreatedAt == 0 {
+		t.Error("expected created_at to be set")
+	}
+
+	// A missing guild_id is rejected at the boundary.
+	if _, err := h.ListAuditLog(ctx, &adminv1.ListAuditLogRequest{}); err == nil {
+		t.Error("expected a missing guild_id to be rejected")
+	}
+	// An inverted time range is rejected before it reaches the database.
+	if _, err := h.ListAuditLog(ctx, &adminv1.ListAuditLogRequest{
+		GuildId: guild.String(), After: 2000, Before: 1000,
+	}); err == nil {
+		t.Error("expected an inverted after/before range to be rejected")
 	}
 }

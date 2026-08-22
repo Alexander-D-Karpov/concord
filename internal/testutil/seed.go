@@ -24,31 +24,70 @@ func SeedUser(t *testing.T, pool *pgxpool.Pool, handle string) uuid.UUID {
 	return id
 }
 
-// SeedRoom inserts a room owned by owner with the given slow-mode interval (seconds),
-// generating a random unique name, and returns its ID. Fails the test on error.
-func SeedRoom(t *testing.T, pool *pgxpool.Pool, owner uuid.UUID, slowModeInterval int) uuid.UUID {
+// SeedGuild inserts a guild owned by owner with a random unique name and returns
+// its ID. It does not add the owner as a member; use SeedMembership for that, so a
+// test can exercise the not-a-member path.
+func SeedGuild(t *testing.T, pool *pgxpool.Pool, owner uuid.UUID) uuid.UUID {
 	t.Helper()
 	var id uuid.UUID
 	err := pool.QueryRow(context.Background(),
-		`INSERT INTO rooms (name, created_by, slow_mode_interval) VALUES ($1, $2, $3) RETURNING id`,
-		fmt.Sprintf("room-%s", uuid.NewString()[:8]), owner, slowModeInterval,
+		`INSERT INTO guilds (name, owner_id) VALUES ($1, $2) RETURNING id`,
+		fmt.Sprintf("guild-%s", uuid.NewString()[:8]), owner,
 	).Scan(&id)
 	if err != nil {
-		t.Fatalf("seed room: %v", err)
+		t.Fatalf("seed guild: %v", err)
 	}
 	return id
 }
 
-// SeedMembership inserts a membership row joining userID to roomID with the given role
-// (e.g. "owner", "member"), failing the test on error.
-func SeedMembership(t *testing.T, pool *pgxpool.Pool, roomID, userID uuid.UUID, role string) {
+// SeedChannel inserts a text channel in guildID and returns its ID.
+func SeedChannel(t *testing.T, pool *pgxpool.Pool, guildID, owner uuid.UUID, slowModeInterval int) uuid.UUID {
+	t.Helper()
+	var id uuid.UUID
+	err := pool.QueryRow(context.Background(),
+		`INSERT INTO channels (guild_id, name, type, created_by, slow_mode_interval)
+		 VALUES ($1, $2, 0, $3, $4) RETURNING id`,
+		guildID, fmt.Sprintf("chan-%s", uuid.NewString()[:8]), owner, slowModeInterval,
+	).Scan(&id)
+	if err != nil {
+		t.Fatalf("seed channel: %v", err)
+	}
+	return id
+}
+
+// SeedRoom creates a guild and one text channel inside it, returning the CHANNEL
+// id. It exists so the many tests written against the old flat room model keep
+// working: a "room" is now a channel, and its guild is implicit.
+func SeedRoom(t *testing.T, pool *pgxpool.Pool, owner uuid.UUID, slowModeInterval int) uuid.UUID {
+	t.Helper()
+	guildID := SeedGuild(t, pool, owner)
+	return SeedChannel(t, pool, guildID, owner, slowModeInterval)
+}
+
+// SeedMembership joins userID to the guild owning channelID with the given role.
+// Membership is guild-level now, so passing any channel of a guild has the same
+// effect. Callers that already hold a guild id should use SeedGuildMembership.
+func SeedMembership(t *testing.T, pool *pgxpool.Pool, channelID, userID uuid.UUID, role string) {
+	t.Helper()
+	var guildID uuid.UUID
+	if err := pool.QueryRow(context.Background(),
+		`SELECT guild_id FROM channels WHERE id = $1`, channelID).Scan(&guildID); err != nil {
+		t.Fatalf("seed membership: resolve guild for channel %s: %v", channelID, err)
+	}
+	SeedGuildMembership(t, pool, guildID, userID, role)
+}
+
+// SeedGuildMembership joins userID to guildID with the given role
+// ("member"/"moderator"/"admin"), failing the test on error.
+func SeedGuildMembership(t *testing.T, pool *pgxpool.Pool, guildID, userID uuid.UUID, role string) {
 	t.Helper()
 	_, err := pool.Exec(context.Background(),
-		`INSERT INTO memberships (room_id, user_id, role) VALUES ($1, $2, $3)`,
-		roomID, userID, role,
+		`INSERT INTO guild_members (guild_id, user_id, legacy_role) VALUES ($1, $2, $3)
+		 ON CONFLICT (guild_id, user_id) DO UPDATE SET legacy_role = EXCLUDED.legacy_role`,
+		guildID, userID, role,
 	)
 	if err != nil {
-		t.Fatalf("seed membership: %v", err)
+		t.Fatalf("seed guild membership: %v", err)
 	}
 }
 

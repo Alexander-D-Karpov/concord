@@ -5,63 +5,42 @@ import (
 	"testing"
 
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
+	"github.com/Alexander-D-Karpov/concord/internal/channels"
+	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/infra"
-	"github.com/Alexander-D-Karpov/concord/internal/rooms"
 	"github.com/Alexander-D-Karpov/concord/internal/testutil"
 	"github.com/google/uuid"
 )
 
 // newPolicyTestService builds a minimal chat.Service (no hub/slowmode/mentions) for
-// exercising SendMessage's room-policy enforcement against a live database.
-func newPolicyTestService(t *testing.T) (*Service, *rooms.Repository) {
+// exercising SendMessage's content policy against a live database.
+func newPolicyTestService(t *testing.T) (*Service, *guilds.Repository) {
 	t.Helper()
 	pool := testutil.Pool(t)
 	repo := NewRepository(pool, infra.NewSnowflakeGenerator(1))
-	roomsRepo := rooms.NewRepository(pool)
-	svc := NewService(repo, roomsRepo, nil, nil, nil, nil, nil, nil)
-	return svc, roomsRepo
+	channelsRepo := channels.NewRepository(pool)
+	guildsRepo := guilds.NewRepository(pool)
+	svc := NewService(repo, channelsRepo, guildsRepo, nil, nil, nil, nil, nil, nil)
+	return svc, guildsRepo
 }
 
-// TestSendMessageWhoCanPost verifies that when who_can_post is "moderator", a plain
-// member is refused but a moderator/admin can still post.
-func TestSendMessageWhoCanPost(t *testing.T) {
-	svc, roomsRepo := newPolicyTestService(t)
+// guildOf resolves the guild owning a channel, since settings are guild-scoped
+// while the tests below seed and address channels.
+func guildOf(t *testing.T, channelID uuid.UUID) uuid.UUID {
+	t.Helper()
 	pool := testutil.Pool(t)
-	ctx := context.Background()
-
-	owner := testutil.SeedUser(t, pool, "owner-"+uuid.NewString()[:8])
-	member := testutil.SeedUser(t, pool, "member-"+uuid.NewString()[:8])
-	room := testutil.SeedRoom(t, pool, owner, 0)
-	testutil.SeedMembership(t, pool, room, owner, "admin")
-	testutil.SeedMembership(t, pool, room, member, "member")
-
-	// Restrict posting to moderators+.
-	s, err := roomsRepo.GetSettings(ctx, room)
-	if err != nil {
-		t.Fatal(err)
+	var guildID uuid.UUID
+	if err := pool.QueryRow(context.Background(),
+		`SELECT guild_id FROM channels WHERE id = $1`, channelID).Scan(&guildID); err != nil {
+		t.Fatalf("resolve guild for channel %s: %v", channelID, err)
 	}
-	s.WhoCanPost = "moderator"
-	if err := roomsRepo.UpdateSettings(ctx, room, s); err != nil {
-		t.Fatal(err)
-	}
-
-	// Plain member is refused.
-	memberCtx := interceptor.ContextWithAuth(ctx, member.String(), "member", nil)
-	if _, err := svc.SendMessage(memberCtx, SendMessageParams{RoomID: room.String(), Content: "hi"}); err == nil {
-		t.Fatal("expected member to be refused when who_can_post=moderator")
-	}
-
-	// Admin can post.
-	adminCtx := interceptor.ContextWithAuth(ctx, owner.String(), "owner", nil)
-	if _, err := svc.SendMessage(adminCtx, SendMessageParams{RoomID: room.String(), Content: "hello"}); err != nil {
-		t.Fatalf("expected admin to be allowed to post, got %v", err)
-	}
+	return guildID
 }
 
 // TestSendMessageWordFilterCensor verifies filtered words are masked (whole-word,
 // case-insensitive) in the stored message content, while substrings are untouched.
 func TestSendMessageWordFilterCensor(t *testing.T) {
-	svc, roomsRepo := newPolicyTestService(t)
+	svc, guildsRepo := newPolicyTestService(t)
 	pool := testutil.Pool(t)
 	ctx := context.Background()
 
@@ -69,9 +48,10 @@ func TestSendMessageWordFilterCensor(t *testing.T) {
 	room := testutil.SeedRoom(t, pool, owner, 0)
 	testutil.SeedMembership(t, pool, room, owner, "admin")
 
-	s, _ := roomsRepo.GetSettings(ctx, room)
+	guildID := guildOf(t, room)
+	s, _ := guildsRepo.GetSettings(ctx, guildID)
 	s.WordFilters = []string{"badword"}
-	if err := roomsRepo.UpdateSettings(ctx, room, s); err != nil {
+	if err := guildsRepo.UpdateSettings(ctx, guildID, s); err != nil {
 		t.Fatal(err)
 	}
 

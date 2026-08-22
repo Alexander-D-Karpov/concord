@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package concord.invites.v1;
+
+option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/invites/v1;invitesv1";
+
+import "google/api/annotations.proto";
+import "common/v1/types.proto";
+
+message CreateInviteRequest {
+  string guild_id = 1;
+  string channel_id = 2;        // landing channel; empty uses the system channel
+  int32 max_uses = 3;           // 0 = unlimited
+  int64 max_age_seconds = 4;    // 0 = never expires
+}
+
+// CreateDirectInviteRequest addresses an invite to one user, which puts it in their
+// invite inbox rather than producing a shareable link.
+message CreateDirectInviteRequest {
+  string guild_id = 1;
+  string user_id = 2;
+  string channel_id = 3;
+}
+
+message GetInviteRequest { string code = 1; }
+
+// InvitePreview is what an unauthenticated visitor may see for a code. It
+// deliberately excludes the inviter and use counts.
+message InvitePreview {
+  string code = 1;
+  string guild_id = 2;
+  string guild_name = 3;
+  string guild_icon_url = 4;
+  int32 member_count = 5;
+  string channel_id = 6;
+  bool is_valid = 7;
+}
+
+message AcceptInviteRequest { string code = 1; }
+message AcceptInviteResponse {
+  concord.common.v1.Guild guild = 1;
+  concord.common.v1.GuildMember member = 2;
+  string landing_channel_id = 3;
+}
+
+message RevokeInviteRequest { string code = 1; }
+
+message ListGuildInvitesRequest { string guild_id = 1; }
+message ListGuildInvitesResponse { repeated concord.common.v1.Invite invites = 1; }
+
+// ListMyInvitesRequest is the recipient's inbox of invites addressed to them.
+message ListMyInvitesRequest {}
+message ListMyInvitesResponse { repeated concord.common.v1.Invite invites = 1; }
+
+message SetVanityUrlRequest {
+  string guild_id = 1;
+  string vanity_url = 2;        // empty clears it
+}
+
+message EmptyResponse {}
+
+service InvitesService {
+  rpc CreateInvite(CreateInviteRequest) returns (concord.common.v1.Invite) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/invites" body: "*" };
+  }
+  rpc CreateDirectInvite(CreateDirectInviteRequest) returns (concord.common.v1.Invite) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/invites/direct" body: "*" };
+  }
+  // Public: a code must be previewable before the visitor has an account.
+  rpc GetInvite(GetInviteRequest) returns (InvitePreview) {
+    option (google.api.http) = { get: "/v1/invites/{code}" };
+  }
+  rpc AcceptInvite(AcceptInviteRequest) returns (AcceptInviteResponse) {
+    option (google.api.http) = { post: "/v1/invites/{code}" body: "*" };
+  }
+  rpc RevokeInvite(RevokeInviteRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/invites/{code}" };
+  }
+  rpc ListGuildInvites(ListGuildInvitesRequest) returns (ListGuildInvitesResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/invites" };
+  }
+  rpc ListMyInvites(ListMyInvitesRequest) returns (ListMyInvitesResponse) {
+    option (google.api.http) = { get: "/v1/invites" };
+  }
+  rpc SetVanityUrl(SetVanityUrlRequest) returns (concord.common.v1.Guild) {
+    option (google.api.http) = { put: "/v1/guilds/{guild_id}/vanity" body: "*" };
+  }
+}

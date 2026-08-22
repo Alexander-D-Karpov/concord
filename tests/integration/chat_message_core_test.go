@@ -13,16 +13,14 @@ import (
 
 func TestChatMessageCore_Characterization(t *testing.T) {
 	pool := testutil.Pool(t)
-	testutil.Truncate(t, pool, "messages", "message_reactions", "pinned_messages", "memberships", "rooms", "users")
+	testutil.Truncate(t, pool, "messages", "message_reactions", "pinned_messages", "guild_members", "channels", "guilds", "users")
 
 	ctx := context.Background()
 	repo := chat.NewRepository(pool, infra.NewSnowflakeGenerator(1))
 
 	author := testutil.SeedUser(t, pool, "author")
-	var roomID uuid.UUID
-	require.NoError(t, pool.QueryRow(ctx,
-		`INSERT INTO rooms (name, created_by) VALUES ($1,$2) RETURNING id`,
-		"r-"+uuid.NewString()[:8], author).Scan(&roomID))
+	roomID := testutil.SeedRoom(t, pool, author, 0)
+	testutil.SeedMembership(t, pool, roomID, author, "admin")
 
 	parent := &chat.Message{RoomID: roomID, AuthorID: author, Content: "parent", ReplyMentionAuthor: true}
 	require.NoError(t, repo.Create(ctx, parent))
