@@ -2,8 +2,10 @@ package features
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
@@ -15,6 +17,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/features/gifprovider"
 	"github.com/Alexander-D-Karpov/concord/internal/infra"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -274,26 +277,101 @@ func (s *Service) CancelScheduledMessage(ctx context.Context, req *featuresv1.Ca
 	return &emptypb.Empty{}, nil
 }
 
-// SaveBookmark creates or updates the caller's bookmark on a message (note/tags
-// overwrite on repeat). Requires authentication.
+// SaveBookmark creates or updates the caller's bookmark on a message (note, tags,
+// and the stored snapshot overwrite on repeat). Requires authentication.
+//
+// The message's room or DM channel is resolved server-side along with an access
+// check; it is deliberately not taken from the request. Returns NotFound both for
+// a message that does not exist and for one the caller cannot see, so the response
+// does not reveal which.
 func (s *Service) SaveBookmark(ctx context.Context, req *featuresv1.SaveBookmarkRequest) (*commonv1.Bookmark, error) {
 	userID := interceptor.GetUserID(ctx)
 	if userID == "" {
 		return nil, errors.ToGRPCError(errors.Unauthorized("not authenticated"))
 	}
-	userUUID, _ := uuid.Parse(userID)
-	msgID, _ := strconv.ParseInt(req.MessageId, 10, 64)
-	roomID, channelID := parseOptionalUUIDs(req.RoomId, req.ChannelId)
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, errors.ToGRPCError(errors.Unauthorized("invalid identity"))
+	}
+	msgID, err := strconv.ParseInt(req.MessageId, 10, 64)
+	if err != nil {
+		return nil, errors.ToGRPCError(errors.BadRequest("invalid message_id"))
+	}
 
-	bmID, createdAt, err := s.repo.UpsertBookmark(ctx, userUUID, msgID, roomID, channelID, req.Note, req.Tags)
+	snap, err := s.repo.LoadMessageForBookmark(ctx, userUUID, msgID)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, errors.ToGRPCError(errors.NotFound("message not found"))
+		}
+		return nil, errors.ToGRPCError(errors.Internal("bookmark failed", err))
+	}
+
+	bmID, createdAt, err := s.repo.UpsertBookmark(ctx, userUUID, msgID, snap, req.Note, req.Tags)
 	if err != nil {
 		return nil, errors.ToGRPCError(errors.Internal("bookmark failed", err))
 	}
-	return &commonv1.Bookmark{
-		Id: bmID.String(), MessageId: req.MessageId, RoomId: req.RoomId,
-		ChannelId: req.ChannelId, Note: req.Note, Tags: req.Tags,
-		CreatedAt: timestamppb.New(createdAt),
-	}, nil
+
+	bm := &commonv1.Bookmark{
+		Id: bmID.String(), MessageId: req.MessageId,
+		Note: req.Note, Tags: req.Tags,
+		CreatedAt:       timestamppb.New(createdAt),
+		MessageSnapshot: snapshotToProto(msgID, snap),
+	}
+	if snap.RoomID != nil {
+		bm.RoomId = snap.RoomID.String()
+	}
+	if snap.ChannelID != nil {
+		bm.ChannelId = snap.ChannelID.String()
+	}
+	return bm, nil
+}
+
+// snapshotToProto renders a freshly-taken snapshot as the message the caller saved.
+// commonv1.Message carries no channel_id, so for a DM the location is conveyed by
+// the enclosing Bookmark's channel_id rather than repeated here.
+func snapshotToProto(messageID int64, snap BookmarkSnapshot) *commonv1.Message {
+	msg := &commonv1.Message{
+		Id:        strconv.FormatInt(messageID, 10),
+		AuthorId:  snap.AuthorID.String(),
+		Content:   snap.Content,
+		CreatedAt: timestamppb.New(snap.CreatedAt),
+	}
+	if snap.RoomID != nil {
+		msg.RoomId = snap.RoomID.String()
+	}
+	return msg
+}
+
+// encodeBookmarkCursor packs a keyset position as base64 of "<unix_micros>:<uuid>".
+func encodeBookmarkCursor(ts time.Time, id uuid.UUID) string {
+	return base64.RawURLEncoding.EncodeToString(
+		[]byte(strconv.FormatInt(ts.UnixMicro(), 10) + ":" + id.String()))
+}
+
+// decodeBookmarkCursor reverses encodeBookmarkCursor. A malformed cursor yields
+// (nil, nil) so paging restarts from the top rather than erroring.
+func decodeBookmarkCursor(cursor string) (*time.Time, *uuid.UUID) {
+	if cursor == "" {
+		return nil, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return nil, nil
+	}
+	micros, idStr, ok := strings.Cut(string(raw), ":")
+	if !ok {
+		return nil, nil
+	}
+	us, err := strconv.ParseInt(micros, 10, 64)
+	if err != nil {
+		return nil, nil
+	}
+	id, err := uuid.Parse(idStr)
+	if err != nil {
+		return nil, nil
+	}
+	ts := time.UnixMicro(us).UTC()
+	return &ts, &id
 }
 
 // UnsaveBookmark removes the caller's bookmark on a message. Requires
@@ -311,33 +389,61 @@ func (s *Service) UnsaveBookmark(ctx context.Context, req *featuresv1.UnsaveBook
 	return &emptypb.Empty{}, nil
 }
 
-// GetBookmarks returns the caller's bookmarks, optionally filtered by tag, with
-// limit clamped to 1..100 (default 50). It over-fetches by one to compute HasMore
-// for pagination. Requires authentication.
+// GetBookmarks returns the caller's bookmarks newest-first, optionally filtered by
+// tag and by a full-text query over the snapshot and note, with limit clamped to
+// 1..100 (default 50). It over-fetches by one to compute HasMore, and returns a
+// keyset cursor for the next page. Requires authentication.
 func (s *Service) GetBookmarks(ctx context.Context, req *featuresv1.GetBookmarksRequest) (*featuresv1.GetBookmarksResponse, error) {
 	userID := interceptor.GetUserID(ctx)
 	if userID == "" {
 		return nil, errors.ToGRPCError(errors.Unauthorized("not authenticated"))
 	}
-	userUUID, _ := uuid.Parse(userID)
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, errors.ToGRPCError(errors.Unauthorized("invalid identity"))
+	}
 	limit := int(req.Limit)
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
 
-	rows, err := s.repo.ListBookmarks(ctx, userUUID, req.Tags, limit+1)
+	cursorTS, cursorID := decodeBookmarkCursor(req.Cursor)
+	rows, err := s.repo.ListBookmarks(ctx, userUUID, BookmarkFilter{
+		Tags:     req.Tags,
+		Query:    req.SearchQuery,
+		CursorTS: cursorTS,
+		CursorID: cursorID,
+		Limit:    limit + 1,
+	})
 	if err != nil {
 		return nil, errors.ToGRPCError(errors.Internal("query failed", err))
 	}
 
-	var bookmarks []*commonv1.Bookmark
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+
+	bookmarks := make([]*commonv1.Bookmark, 0, len(rows))
 	for _, row := range rows {
 		bm := &commonv1.Bookmark{
 			Id: row.ID.String(), MessageId: strconv.FormatInt(row.MessageID, 10),
 			Note: row.Note, Tags: row.Tags, CreatedAt: timestamppb.New(row.CreatedAt),
+			SourceDeleted: row.SourceDeleted,
+			MessageSnapshot: &commonv1.Message{
+				Id:      strconv.FormatInt(row.MessageID, 10),
+				Content: row.SnapshotContent,
+			},
+		}
+		if row.SnapshotAuthorID != nil {
+			bm.MessageSnapshot.AuthorId = row.SnapshotAuthorID.String()
+		}
+		if row.SnapshotCreatedAt != nil {
+			bm.MessageSnapshot.CreatedAt = timestamppb.New(*row.SnapshotCreatedAt)
 		}
 		if row.RoomID != nil {
 			bm.RoomId = row.RoomID.String()
+			bm.MessageSnapshot.RoomId = row.RoomID.String()
 		}
 		if row.ChannelID != nil {
 			bm.ChannelId = row.ChannelID.String()
@@ -345,11 +451,12 @@ func (s *Service) GetBookmarks(ctx context.Context, req *featuresv1.GetBookmarks
 		bookmarks = append(bookmarks, bm)
 	}
 
-	hasMore := len(bookmarks) > limit
-	if hasMore {
-		bookmarks = bookmarks[:limit]
+	resp := &featuresv1.GetBookmarksResponse{Bookmarks: bookmarks, HasMore: hasMore}
+	if hasMore && len(rows) > 0 {
+		last := rows[len(rows)-1]
+		resp.NextCursor = encodeBookmarkCursor(last.CreatedAt, last.ID)
 	}
-	return &featuresv1.GetBookmarksResponse{Bookmarks: bookmarks, HasMore: hasMore}, nil
+	return resp, nil
 }
 
 // GetEditHistory returns a message's prior versions, newest first. Requires

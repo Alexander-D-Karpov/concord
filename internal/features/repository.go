@@ -295,20 +295,79 @@ type BookmarkRow struct {
 	Note      string
 	Tags      []string
 	CreatedAt time.Time
+
+	SnapshotContent   string
+	SnapshotAuthorID  *uuid.UUID
+	SnapshotCreatedAt *time.Time
+	SourceDeleted     bool
+}
+
+// BookmarkSnapshot is the server-resolved location and content of a message the
+// caller is allowed to bookmark. It is produced by LoadMessageForBookmark, never
+// taken from the request.
+type BookmarkSnapshot struct {
+	RoomID    *uuid.UUID
+	ChannelID *uuid.UUID
+	Content   string
+	AuthorID  uuid.UUID
+	CreatedAt time.Time
+}
+
+// LoadMessageForBookmark resolves a message the caller can actually see and
+// returns the snapshot to store. It looks in room messages (gated on membership)
+// and then DM messages (gated on participation), returning pgx.ErrNoRows when
+// neither matches.
+//
+// This is the authorization boundary for bookmarking: the request's message id is
+// attacker-controlled, so the room/channel it belongs to must be derived here
+// rather than believed. Without it, storing a content snapshot would turn
+// SaveBookmark into a read primitive for arbitrary message ids.
+func (r *Repository) LoadMessageForBookmark(ctx context.Context, userID uuid.UUID, messageID int64) (BookmarkSnapshot, error) {
+	var snap BookmarkSnapshot
+
+	err := r.pool.QueryRow(ctx,
+		`SELECT m.room_id, m.content, m.author_id, m.created_at
+		   FROM messages m
+		   JOIN memberships mem ON mem.room_id = m.room_id AND mem.user_id = $1
+		  WHERE m.id = $2 AND m.deleted_at IS NULL`,
+		userID, messageID,
+	).Scan(&snap.RoomID, &snap.Content, &snap.AuthorID, &snap.CreatedAt)
+	if err == nil {
+		return snap, nil
+	}
+	if err != pgx.ErrNoRows {
+		return snap, err
+	}
+
+	err = r.pool.QueryRow(ctx,
+		`SELECT m.channel_id, m.content, m.author_id, m.created_at
+		   FROM dm_messages m
+		   JOIN dm_participants p ON p.channel_id = m.channel_id AND p.user_id = $1
+		  WHERE m.id = $2 AND m.deleted_at IS NULL`,
+		userID, messageID,
+	).Scan(&snap.ChannelID, &snap.Content, &snap.AuthorID, &snap.CreatedAt)
+	if err != nil {
+		return snap, err
+	}
+	return snap, nil
 }
 
 // UpsertBookmark creates or updates the user's bookmark for a message (unique per
-// user+message): on conflict it overwrites note and tags. Returns the bookmark id
-// and created_at.
-func (r *Repository) UpsertBookmark(ctx context.Context, userID uuid.UUID, messageID int64, roomID, channelID *uuid.UUID, note string, tags []string) (uuid.UUID, time.Time, error) {
+// user+message): on conflict it overwrites note, tags, and the stored snapshot, so
+// re-saving refreshes the copy. Returns the bookmark id and created_at.
+func (r *Repository) UpsertBookmark(ctx context.Context, userID uuid.UUID, messageID int64, snap BookmarkSnapshot, note string, tags []string) (uuid.UUID, time.Time, error) {
 	var id uuid.UUID
 	var createdAt time.Time
 	err := r.pool.QueryRow(ctx,
-		`INSERT INTO bookmarks (user_id, message_id, room_id, channel_id, note, tags)
-		 VALUES ($1,$2,$3,$4,$5,$6)
-		 ON CONFLICT (user_id, message_id) DO UPDATE SET note = $5, tags = $6
+		`INSERT INTO bookmarks (user_id, message_id, room_id, channel_id, note, tags,
+		                        snapshot_content, snapshot_author_id, snapshot_created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		 ON CONFLICT (user_id, message_id) DO UPDATE SET
+		     note = $5, tags = $6,
+		     snapshot_content = $7, snapshot_author_id = $8, snapshot_created_at = $9
 		 RETURNING id, created_at`,
-		userID, messageID, roomID, channelID, note, tags,
+		userID, messageID, snap.RoomID, snap.ChannelID, note, tags,
+		snap.Content, snap.AuthorID, snap.CreatedAt,
 	).Scan(&id, &createdAt)
 	return id, createdAt, err
 }
@@ -319,23 +378,57 @@ func (r *Repository) DeleteBookmark(ctx context.Context, userID uuid.UUID, messa
 	return err
 }
 
-// ListBookmarks returns the user's bookmarks newest-first, up to limit. When tags
-// is non-empty it keeps only bookmarks overlapping any of those tags (the &&
-// array-overlap operator). Rows that fail to scan are skipped.
-func (r *Repository) ListBookmarks(ctx context.Context, userID uuid.UUID, tags []string, limit int) ([]BookmarkRow, error) {
-	query := `SELECT id, message_id, room_id, channel_id, note, tags, created_at
-			  FROM bookmarks WHERE user_id = $1`
+// BookmarkFilter narrows and pages a bookmark listing. Tags matches any overlap,
+// Query is full-text over the snapshot and the note, and CursorTS/CursorID are the
+// keyset position from the previous page.
+type BookmarkFilter struct {
+	Tags     []string
+	Query    string
+	CursorTS *time.Time
+	CursorID *uuid.UUID
+	Limit    int
+}
+
+// ListBookmarks returns the user's bookmarks newest-first. SourceDeleted is
+// computed per row by probing for the still-live source message, so a bookmark
+// whose message was deleted still renders from its snapshot.
+//
+// Paging is keyset on (created_at, id) rather than LIMIT/OFFSET: bookmarks.id is a
+// random UUID and therefore not orderable by itself, and offsets skip or repeat
+// rows when a concurrent insert shifts the window.
+func (r *Repository) ListBookmarks(ctx context.Context, userID uuid.UUID, f BookmarkFilter) ([]BookmarkRow, error) {
+	query := `SELECT b.id, b.message_id, b.room_id, b.channel_id, b.note, b.tags, b.created_at,
+	                 b.snapshot_content, b.snapshot_author_id, b.snapshot_created_at,
+	                 NOT (
+	                     EXISTS (SELECT 1 FROM messages m
+	                              WHERE m.id = b.message_id AND m.deleted_at IS NULL)
+	                  OR EXISTS (SELECT 1 FROM dm_messages d
+	                              WHERE d.id = b.message_id AND d.deleted_at IS NULL)
+	                 ) AS source_deleted
+	            FROM bookmarks b WHERE b.user_id = $1`
 	args := []interface{}{userID}
 	argIdx := 2
 
-	if len(tags) > 0 {
-		query += fmt.Sprintf(" AND tags && $%d", argIdx)
-		args = append(args, tags)
+	if len(f.Tags) > 0 {
+		query += fmt.Sprintf(" AND b.tags && $%d", argIdx)
+		args = append(args, f.Tags)
 		argIdx++
 	}
 
-	query += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", argIdx)
-	args = append(args, limit)
+	if f.Query != "" {
+		query += fmt.Sprintf(" AND b.search_vector @@ plainto_tsquery('simple', $%d)", argIdx)
+		args = append(args, f.Query)
+		argIdx++
+	}
+
+	if f.CursorTS != nil && f.CursorID != nil {
+		query += fmt.Sprintf(" AND (b.created_at, b.id) < ($%d, $%d)", argIdx, argIdx+1)
+		args = append(args, *f.CursorTS, *f.CursorID)
+		argIdx += 2
+	}
+
+	query += fmt.Sprintf(" ORDER BY b.created_at DESC, b.id DESC LIMIT $%d", argIdx)
+	args = append(args, f.Limit)
 
 	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -346,12 +439,14 @@ func (r *Repository) ListBookmarks(ctx context.Context, userID uuid.UUID, tags [
 	var result []BookmarkRow
 	for rows.Next() {
 		var row BookmarkRow
-		if err := rows.Scan(&row.ID, &row.MessageID, &row.RoomID, &row.ChannelID, &row.Note, &row.Tags, &row.CreatedAt); err != nil {
-			continue
+		if err := rows.Scan(&row.ID, &row.MessageID, &row.RoomID, &row.ChannelID, &row.Note,
+			&row.Tags, &row.CreatedAt, &row.SnapshotContent, &row.SnapshotAuthorID,
+			&row.SnapshotCreatedAt, &row.SourceDeleted); err != nil {
+			return nil, err
 		}
 		result = append(result, row)
 	}
-	return result, nil
+	return result, rows.Err()
 }
 
 // EditHistoryRow is one prior version of an edited message; Version is the

@@ -51,10 +51,14 @@ message CancelScheduledMessageRequest {
 
 message SaveBookmarkRequest {
   string message_id = 1;
-  string room_id = 2;
-  string channel_id = 3;
   string note = 4;
   repeated string tags = 5;
+
+  // The message's location is resolved server-side from message_id, together
+  // with the access check. Accepting it from the client let a caller bookmark
+  // any message id and label it with a room they had never joined.
+  reserved 2, 3;
+  reserved "room_id", "channel_id";
 }
 
 message UnsaveBookmarkRequest {
@@ -71,6 +75,10 @@ message GetBookmarksRequest {
 message GetBookmarksResponse {
   repeated concord.common.v1.Bookmark bookmarks = 1;
   bool has_more = 2;
+
+  // Opaque keyset cursor; pass back as GetBookmarksRequest.cursor. Empty when
+  // has_more is false.
+  string next_cursor = 3;
 }
 
 message GetEditHistoryRequest {

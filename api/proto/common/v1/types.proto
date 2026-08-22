@@ -163,7 +163,14 @@ message Bookmark {
   string note = 5;
   repeated string tags = 6;
   google.protobuf.Timestamp created_at = 7;
+
+  // A copy of the message taken when the bookmark was saved, not a live view.
+  // A later edit does not rewrite it, and it survives deletion of the source.
   Message message_snapshot = 8;
+
+  // True when the message this bookmark points at no longer exists, so the UI
+  // can label the snapshot as historical.
+  bool source_deleted = 9;
 }
 
 message ScheduledMessage {
