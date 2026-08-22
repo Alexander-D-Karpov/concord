@@ -10,14 +10,20 @@ import "google/protobuf/empty.proto";
 enum DevicePlatform {
   DEVICE_PLATFORM_UNSPECIFIED = 0;
   DEVICE_PLATFORM_ANDROID = 1;
+  DEVICE_PLATFORM_IOS = 2;
+  DEVICE_PLATFORM_WEB = 3;
 }
 
 message RegisterDeviceRequest {
   string device_id = 1;   // client-generated stable UUID, survives token rotation
   DevicePlatform platform = 2;
-  string fcm_token = 3;
+  string token = 6;       // provider device token (FCM registration id, APNs token)
   string app_version = 4;
   string locale = 5;
+
+  // Renamed to `token`: the stored column is no longer FCM-specific.
+  reserved 3;
+  reserved "fcm_token";
 }
 message RegisterDeviceResponse { string device_id = 1; }
 message UnregisterDeviceRequest { string device_id = 1; }

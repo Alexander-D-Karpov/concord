@@ -325,15 +325,13 @@ func run() error {
 	dmHandler.SetTypingService(typingSvc)
 
 	if cfg.Push.Enabled {
-		// TODO(push): when the FCM adapter lands, use push.NewFCMSender(ctx, cfg.Push.CredentialsFile)
-		// if cfg.Push.CredentialsFile != ""; until then deliveries are dropped by the noop sender.
-		sender := push.NewNoopSender()
-		pushDispatcher := push.NewDispatcher(pushRepo, sender, logger)
+		senders := buildPushSenders(ctx, cfg.Push, logger)
+		pushDispatcher := push.NewDispatcher(pushRepo, senders, logger)
 		pushDispatcher.Start(ctx)
 		pushNotifier := push.NewNotifier(push.NewMuteChecker(featuresRepo), pushDispatcher, logger)
 		chatService.SetPusher(pushNotifier)
 		dmService.SetPusher(pushNotifier)
-		logger.Info("push notifications enabled")
+		logger.Info("push notifications enabled", zap.Int("providers", len(senders)))
 	}
 
 	unfurlService := unfurl.NewService(cacheClient)
@@ -602,6 +600,48 @@ func run() error {
 	}
 
 	return nil
+}
+
+// buildPushSenders constructs a Sender per configured provider, keyed by device
+// platform for the dispatcher to route on.
+//
+// Every failure here is non-fatal by design: push is best-effort, and an expired
+// APNs key or an unreadable credentials file must not stop the API from serving.
+// An unconfigured or broken provider is simply absent from the map, and the
+// dispatcher skips devices on that platform.
+func buildPushSenders(ctx context.Context, cfg config.PushConfig, logger *zap.Logger) map[string]push.Sender {
+	senders := make(map[string]push.Sender, 2)
+
+	if cfg.CredentialsFile != "" {
+		sender, err := push.NewFCMSender(ctx, cfg.CredentialsFile, logger)
+		if err != nil {
+			logger.Error("FCM push disabled: credentials could not be loaded", zap.Error(err))
+		} else {
+			senders[push.PlatformAndroid] = sender
+			logger.Info("FCM push enabled")
+		}
+	}
+
+	if cfg.APNsKeyFile != "" {
+		sender, err := push.NewAPNsSender(push.APNsConfig{
+			KeyFile:    cfg.APNsKeyFile,
+			KeyID:      cfg.APNsKeyID,
+			TeamID:     cfg.APNsTeamID,
+			Topic:      cfg.APNsTopic,
+			Production: cfg.APNsProduction,
+		}, logger)
+		if err != nil {
+			logger.Error("APNs push disabled: provider key could not be loaded", zap.Error(err))
+		} else {
+			senders[push.PlatformIOS] = sender
+			logger.Info("APNs push enabled", zap.Bool("production", cfg.APNsProduction))
+		}
+	}
+
+	if len(senders) == 0 {
+		logger.Warn("push is enabled but no provider is configured; notifications will be dropped")
+	}
+	return senders
 }
 
 // keepaliveServerOptions configures HTTP/2 keepalive so idle mobile streams stay

@@ -147,12 +147,24 @@ type EmailConfig struct {
 	FromName    string
 }
 
-// PushConfig controls FCM push notifications. When Enabled is false, no push
-// dispatch wiring is installed (device registration still works). CredentialsFile
-// is the path to the Firebase service-account JSON used by the real FCM sender.
+// PushConfig controls push notification delivery. When Enabled is false, no push
+// dispatch wiring is installed (device registration still works).
+//
+// The two providers are configured independently and each is optional: an instance
+// with only FCM credentials serves Android and skips iOS devices, and vice versa. A
+// provider whose credentials fail to load is logged and disabled, never fatal.
 type PushConfig struct {
-	Enabled         bool
+	Enabled bool
+
+	// CredentialsFile is the Firebase service-account JSON for FCM (Android).
 	CredentialsFile string
+
+	// APNs (iOS) provider-key authentication.
+	APNsKeyFile    string
+	APNsKeyID      string
+	APNsTeamID     string
+	APNsTopic      string // the app's bundle identifier
+	APNsProduction bool   // false targets Apple's sandbox gateway
 }
 
 // Load builds a Config by reading environment variables via os.Getenv, falling
@@ -249,6 +261,11 @@ func Load() (*Config, error) {
 		Push: PushConfig{
 			Enabled:         getEnvBool("PUSH_ENABLED", false),
 			CredentialsFile: getEnv("PUSH_CREDENTIALS_FILE", ""),
+			APNsKeyFile:     getEnv("PUSH_APNS_KEY_FILE", ""),
+			APNsKeyID:       getEnv("PUSH_APNS_KEY_ID", ""),
+			APNsTeamID:      getEnv("PUSH_APNS_TEAM_ID", ""),
+			APNsTopic:       getEnv("PUSH_APNS_TOPIC", ""),
+			APNsProduction:  getEnvBool("PUSH_APNS_PRODUCTION", false),
 		},
 	}
 	return cfg, nil

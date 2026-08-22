@@ -37,11 +37,11 @@ func TestDispatchSendsAndPrunesInvalidTokens(t *testing.T) {
 	repo := NewRepository(pool)
 	ctx := context.Background()
 	user := testutil.SeedUser(t, pool, "pd-"+uuid.NewString()[:8])
-	_ = repo.Upsert(ctx, Device{UserID: user, DeviceID: "good", FCMToken: "tok-good"})
-	_ = repo.Upsert(ctx, Device{UserID: user, DeviceID: "dead", FCMToken: "tok-dead"})
+	_ = repo.Upsert(ctx, Device{UserID: user, DeviceID: "good", Platform: PlatformAndroid, Token: "tok-good"})
+	_ = repo.Upsert(ctx, Device{UserID: user, DeviceID: "dead", Platform: PlatformAndroid, Token: "tok-dead"})
 
 	fs := &fakeSender{invalid: map[string]bool{"tok-dead": true}}
-	d := NewDispatcher(repo, fs, zap.NewNop())
+	d := NewDispatcher(repo, map[string]Sender{PlatformAndroid: fs}, zap.NewNop())
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	d.Start(runCtx)
@@ -58,7 +58,7 @@ func TestDispatchSendsAndPrunesInvalidTokens(t *testing.T) {
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		list, _ := repo.ListByUser(ctx, user)
-		if len(list) == 1 && list[0].FCMToken == "tok-good" {
+		if len(list) == 1 && list[0].Token == "tok-good" {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

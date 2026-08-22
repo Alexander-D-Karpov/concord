@@ -25,18 +25,24 @@ type job struct {
 }
 
 // Dispatcher enqueues pushes and delivers them asynchronously via a worker so the
-// originating RPC never blocks on FCM. Invalid tokens reported by the Sender are
-// pruned from the repository (self-healing).
+// originating RPC never blocks on a push provider. Invalid tokens reported by a
+// Sender are pruned from the repository (self-healing).
+//
+// senders is keyed by device platform. A platform with no registered sender is
+// skipped silently, which is what makes partial configuration usable: an operator
+// with only FCM credentials still serves Android without iOS registrations
+// erroring.
 type Dispatcher struct {
-	repo   *Repository
-	sender Sender
-	logger *zap.Logger
-	queue  chan job
+	repo    *Repository
+	senders map[string]Sender
+	logger  *zap.Logger
+	queue   chan job
 }
 
-// NewDispatcher builds a Dispatcher. Call Start to run the worker.
-func NewDispatcher(repo *Repository, sender Sender, logger *zap.Logger) *Dispatcher {
-	return &Dispatcher{repo: repo, sender: sender, logger: logger, queue: make(chan job, queueSize)}
+// NewDispatcher builds a Dispatcher routing each platform to its Sender. Call Start
+// to run the worker.
+func NewDispatcher(repo *Repository, senders map[string]Sender, logger *zap.Logger) *Dispatcher {
+	return &Dispatcher{repo: repo, senders: senders, logger: logger, queue: make(chan job, queueSize)}
 }
 
 // Start runs the delivery worker until ctx is cancelled.
@@ -73,8 +79,8 @@ func (d *Dispatcher) DispatchCall(userID uuid.UUID, callID, roomOrDMID, callerID
 	d.enqueue(job{userID: userID, data: buildCallData(callID, roomOrDMID, callerID), priority: priorityHigh, ttl: callTTL})
 }
 
-// deliver looks up the user's devices, sends one message per token, and prunes any
-// tokens the provider reported invalid.
+// deliver looks up the user's devices, groups them by platform, hands each group to
+// the matching Sender, and prunes any tokens a provider reported invalid.
 func (d *Dispatcher) deliver(ctx context.Context, j job) {
 	devices, err := d.repo.ListByUser(ctx, j.userID)
 	if err != nil {
@@ -84,17 +90,27 @@ func (d *Dispatcher) deliver(ctx context.Context, j job) {
 	if len(devices) == 0 {
 		return
 	}
-	msgs := make([]Message, 0, len(devices))
+
+	byPlatform := make(map[string][]Message, len(d.senders))
 	for _, dev := range devices {
-		msgs = append(msgs, Message{Token: dev.FCMToken, Data: j.data, Priority: j.priority, CollapseKey: j.collapseKey, TTL: j.ttl})
+		if _, ok := d.senders[dev.Platform]; !ok {
+			continue
+		}
+		byPlatform[dev.Platform] = append(byPlatform[dev.Platform], Message{
+			Token: dev.Token, Data: j.data, Priority: j.priority,
+			CollapseKey: j.collapseKey, TTL: j.ttl,
+		})
 	}
-	invalid, err := d.sender.Send(ctx, msgs)
-	if err != nil {
-		d.logger.Warn("push send failed", zap.Error(err))
-	}
-	for _, tok := range invalid {
-		if err := d.repo.DeleteByToken(ctx, tok); err != nil {
-			d.logger.Warn("failed to prune invalid push token", zap.Error(err))
+
+	for platform, msgs := range byPlatform {
+		invalid, err := d.senders[platform].Send(ctx, msgs)
+		if err != nil {
+			d.logger.Warn("push send failed", zap.String("platform", platform), zap.Error(err))
+		}
+		for _, tok := range invalid {
+			if err := d.repo.DeleteByToken(ctx, tok); err != nil {
+				d.logger.Warn("failed to prune invalid push token", zap.Error(err))
+			}
 		}
 	}
 }

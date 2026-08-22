@@ -33,18 +33,39 @@ func callerID(ctx context.Context) (uuid.UUID, error) {
 	return u, nil
 }
 
+// platformName maps the wire enum to the stored platform string. Migration 023
+// constrains the column and dropped its default, so an unrecognised value must be
+// refused rather than defaulted: silently assuming Android would hand an iOS token
+// to FCM, which fails at delivery time with no clue why.
+func platformName(p pushv1.DevicePlatform) (string, bool) {
+	switch p {
+	case pushv1.DevicePlatform_DEVICE_PLATFORM_ANDROID:
+		return PlatformAndroid, true
+	case pushv1.DevicePlatform_DEVICE_PLATFORM_IOS:
+		return PlatformIOS, true
+	case pushv1.DevicePlatform_DEVICE_PLATFORM_WEB:
+		return PlatformWeb, true
+	default:
+		return "", false
+	}
+}
+
 // RegisterDevice upserts the caller's device (token rotation is an update).
 func (h *Handler) RegisterDevice(ctx context.Context, req *pushv1.RegisterDeviceRequest) (*pushv1.RegisterDeviceResponse, error) {
 	user, err := callerID(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if req.DeviceId == "" || req.FcmToken == "" {
-		return nil, status.Error(codes.InvalidArgument, "device_id and fcm_token are required")
+	if req.DeviceId == "" || req.Token == "" {
+		return nil, status.Error(codes.InvalidArgument, "device_id and token are required")
+	}
+	platform, ok := platformName(req.Platform)
+	if !ok {
+		return nil, status.Error(codes.InvalidArgument, "a known platform is required")
 	}
 	if err := h.repo.Upsert(ctx, Device{
-		UserID: user, DeviceID: req.DeviceId, Platform: "android",
-		FCMToken: req.FcmToken, AppVersion: req.AppVersion, Locale: req.Locale,
+		UserID: user, DeviceID: req.DeviceId, Platform: platform,
+		Token: req.Token, AppVersion: req.AppVersion, Locale: req.Locale,
 	}); err != nil {
 		return nil, errors.ToGRPCError(errors.Internal("register device", err))
 	}

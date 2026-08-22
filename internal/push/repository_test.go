@@ -14,12 +14,12 @@ func TestPushDeviceRepository(t *testing.T) {
 	ctx := context.Background()
 
 	user := testutil.SeedUser(t, pool, "pushu-"+uuid.NewString()[:8])
-	dev := Device{UserID: user, DeviceID: "dev-A", Platform: "android", FCMToken: "tok-1", AppVersion: "1.0", Locale: "en"}
+	dev := Device{UserID: user, DeviceID: "dev-A", Platform: "android", Token: "tok-1", AppVersion: "1.0", Locale: "en"}
 
 	if err := repo.Upsert(ctx, dev); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	dev.FCMToken = "tok-2"
+	dev.Token = "tok-2"
 	if err := repo.Upsert(ctx, dev); err != nil {
 		t.Fatalf("Upsert rotate: %v", err)
 	}
@@ -27,7 +27,7 @@ func TestPushDeviceRepository(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListByUser: %v", err)
 	}
-	if len(list) != 1 || list[0].FCMToken != "tok-2" {
+	if len(list) != 1 || list[0].Token != "tok-2" {
 		t.Fatalf("expected one device with rotated token, got %+v", list)
 	}
 	if err := repo.DeleteByToken(ctx, "tok-2"); err != nil {
@@ -37,7 +37,7 @@ func TestPushDeviceRepository(t *testing.T) {
 	if len(list) != 0 {
 		t.Fatalf("expected token pruned, got %+v", list)
 	}
-	_ = repo.Upsert(ctx, Device{UserID: user, DeviceID: "dev-A", Platform: "android", FCMToken: "tok-3"})
+	_ = repo.Upsert(ctx, Device{UserID: user, DeviceID: "dev-A", Platform: "android", Token: "tok-3"})
 	removed, err := repo.DeleteByUserDevice(ctx, user, "dev-A")
 	if err != nil || !removed {
 		t.Fatalf("DeleteByUserDevice: removed=%v err=%v", removed, err)
