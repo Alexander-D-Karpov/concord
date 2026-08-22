@@ -37,19 +37,25 @@ message JoinVoiceResponse {
   CodecHint codec = 4;
   CryptoSuite crypto = 5;
   repeated Participant participants = 6;
-  uint32 screen_ssrc = 7;
   uint32 expires_in = 8;         // voice token TTL in seconds (client refreshes before this)
   UdpEndpoint tcp_endpoint = 9;  // TCP/TLS fallback endpoint; empty when disabled
+
+  // SSRCs are minted by the voice server during the UDP Hello handshake, long
+  // after this response is built, so the API can never populate them. Clients
+  // read them from the Welcome packet instead.
+  reserved 7;
+  reserved "screen_ssrc";
 }
 
 message Participant {
   string user_id = 1;
-  uint32 ssrc = 2;
   bool muted = 3;
   bool video_enabled = 4;
   bool screen_sharing = 5;
-  uint32 video_ssrc = 6;
-  uint32 screen_ssrc = 7;
+
+  // See JoinVoiceResponse: SSRCs are voice-server state, delivered over UDP.
+  reserved 2, 6, 7;
+  reserved "ssrc", "video_ssrc", "screen_ssrc";
 }
 
 message LeaveVoiceRequest {
@@ -75,8 +81,12 @@ message VoiceParticipant {
   bool muted = 2;
   bool video_enabled = 3;
   bool screen_sharing = 4;
-  bool speaking = 5;
   google.protobuf.Timestamp joined_at = 6;
+
+  // Speaking is detected by the voice server and delivered over the UDP control
+  // channel; the API has no speaking state and only ever sent a constant false.
+  reserved 5;
+  reserved "speaking";
 }
 
 message GetVoiceStatusResponse {

@@ -615,16 +615,16 @@ func (h *Handler) handleBye(data []byte, addr *net.UDPAddr, conn *net.UDPConn) {
 }
 
 // handleSpeaking updates a session's speaking state and relays it to the room. The
-// packet is dropped if its SSRC's session is unknown or its source address does
-// not match, and the relayed payload is rebuilt from server-side session fields so
-// a client can't spoof another user's identity.
+// packet is dropped if its SSRC's session is unknown, the session is an observer,
+// or its source address does not match, and the relayed payload is rebuilt from
+// server-side session fields so a client can't spoof another user's identity.
 func (h *Handler) handleSpeaking(data []byte, addr *net.UDPAddr, conn *net.UDPConn) {
 	var speaking protocol.SpeakingPayload
 	if err := json.Unmarshal(data[1:], &speaking); err != nil {
 		return
 	}
 	sess := h.sessionManager.GetBySSRC(speaking.SSRC)
-	if sess == nil || sess.AddrChanged(addr) {
+	if sess == nil || sess.IsObserver || sess.AddrChanged(addr) {
 		return
 	}
 	sess.SetSpeaking(speaking.Speaking)
@@ -643,15 +643,15 @@ func (h *Handler) handleSpeaking(data []byte, addr *net.UDPAddr, conn *net.UDPCo
 }
 
 // handleMediaState applies a sender's mute/video/screen-share toggle and
-// rebroadcasts the authoritative state to the room. Dropped if the SSRC is unknown
-// or the source address does not match the session.
+// rebroadcasts the authoritative state to the room. Dropped if the SSRC is unknown,
+// the session is an observer, or the source address does not match the session.
 func (h *Handler) handleMediaState(data []byte, addr *net.UDPAddr, conn *net.UDPConn) {
 	var ms protocol.MediaStatePayload
 	if err := json.Unmarshal(data[1:], &ms); err != nil {
 		return
 	}
 	sess := h.sessionManager.GetBySSRC(ms.SSRC)
-	if sess == nil || sess.AddrChanged(addr) {
+	if sess == nil || sess.IsObserver || sess.AddrChanged(addr) {
 		return
 	}
 	sess.SetMuted(ms.Muted)

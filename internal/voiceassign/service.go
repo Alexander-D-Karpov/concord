@@ -127,13 +127,13 @@ type CryptoSuite struct {
 }
 
 // VoiceParticipant is the externally reported view of a room member. Speaking is
-// not tracked server-side here and is always false.
+// deliberately absent: it is detected by the voice server and delivered to clients
+// over the UDP control channel, so the API has no authoritative value for it.
 type VoiceParticipant struct {
 	UserID        string
 	Muted         bool
 	VideoEnabled  bool
 	ScreenSharing bool
-	Speaking      bool
 	JoinedAt      int64
 }
 
@@ -724,9 +724,8 @@ func (s *Service) UpdateMediaPrefs(ctx context.Context, roomID, userID string, m
 	return apperr.NotFound("session not found")
 }
 
-// GetVoiceParticipants returns the room's current members as VoiceParticipants
-// (Speaking always false; not tracked here). Never errors — an unknown room
-// yields an empty slice.
+// GetVoiceParticipants returns the room's current members as VoiceParticipants.
+// Never errors — an unknown room yields an empty slice.
 func (s *Service) GetVoiceParticipants(ctx context.Context, roomID string) ([]*VoiceParticipant, error) {
 	sessions := s.sessions.getRoomParticipants(roomID)
 
@@ -737,7 +736,6 @@ func (s *Service) GetVoiceParticipants(ctx context.Context, roomID string) ([]*V
 			Muted:         sess.Muted,
 			VideoEnabled:  sess.VideoEnabled,
 			ScreenSharing: sess.ScreenSharing,
-			Speaking:      false,
 			JoinedAt:      sess.JoinedAt,
 		}
 	}

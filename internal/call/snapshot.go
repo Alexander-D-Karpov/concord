@@ -178,7 +178,6 @@ func ToParticipantState(p *voiceassign.VoiceParticipant) *streamv1.VoiceParticip
 		Muted:         p.Muted,
 		VideoEnabled:  p.VideoEnabled,
 		ScreenSharing: p.ScreenSharing,
-		Speaking:      p.Speaking,
 	}
 	if p.JoinedAt > 0 {
 		st.JoinedAt = timestamppb.New(time.Unix(p.JoinedAt, 0))

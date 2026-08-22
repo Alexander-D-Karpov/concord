@@ -78,11 +78,13 @@ message VoiceParticipantState {
   bool muted = 2;
   bool video_enabled = 3;
   bool screen_sharing = 4;
-  bool speaking = 5;
   google.protobuf.Timestamp joined_at = 6;
-  uint32 ssrc = 7;
-  uint32 video_ssrc = 8;
-  uint32 screen_ssrc = 9;
+
+  // Speaking and the SSRC triple are voice-server state delivered over the UDP
+  // control channel. The API never had them: speaking was a constant false and
+  // the SSRCs were never written.
+  reserved 5, 7, 8, 9;
+  reserved "speaking", "ssrc", "video_ssrc", "screen_ssrc";
 }
 
 // Exactly one of room_id / channel_id is set.
@@ -105,8 +107,11 @@ message VoiceStateChanged {
   string user_id = 2;
   bool muted = 3;
   bool video_enabled = 4;
-  bool speaking = 5;
   bool screen_sharing = 6;
+
+  // See VoiceParticipantState: speaking arrives over UDP, not here.
+  reserved 5;
+  reserved "speaking";
 }
 
 message RoomUpdated {

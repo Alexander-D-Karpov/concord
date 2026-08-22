@@ -260,8 +260,10 @@ func (h *Handler) LeaveVoice(ctx context.Context, req *callv1.LeaveVoiceRequest)
 }
 
 // SetMediaPrefs updates the caller's mute/video/screen-share flags in the voice
-// session and broadcasts a VoiceStateChanged event (with Speaking forced false)
-// to the room so peers reflect the new media state.
+// session and broadcasts a VoiceStateChanged event to the room so peers reflect
+// the new media state. The event no longer carries a speaking flag: it previously
+// sent a constant false, which stomped the real indicator the voice server had
+// already delivered over UDP on every mute toggle.
 func (h *Handler) SetMediaPrefs(ctx context.Context, req *callv1.SetMediaPrefsRequest) (*callv1.EmptyResponse, error) {
 	userID, err := h.requireVoiceAccess(ctx, req.RoomId)
 	if err != nil {
@@ -285,7 +287,6 @@ func (h *Handler) SetMediaPrefs(ctx context.Context, req *callv1.SetMediaPrefsRe
 					Muted:         req.Muted,
 					VideoEnabled:  req.VideoEnabled,
 					ScreenSharing: req.ScreenSharing,
-					Speaking:      false,
 				},
 			},
 		})
@@ -314,7 +315,6 @@ func (h *Handler) GetVoiceStatus(ctx context.Context, req *callv1.GetVoiceStatus
 			Muted:         p.Muted,
 			VideoEnabled:  p.VideoEnabled,
 			ScreenSharing: p.ScreenSharing,
-			Speaking:      p.Speaking,
 			JoinedAt:      timestamppb.New(time.Unix(p.JoinedAt, 0)),
 		}
 	}
