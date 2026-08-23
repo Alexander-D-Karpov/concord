@@ -25,4 +25,25 @@
 // effect; edit-history recording happens inside the repository's core edit
 // transaction (via the RecordEdit hook wired in NewRepository), not in the
 // service.
+//
+// # Search
+//
+// SearchMessages is global by default: with no room_id it covers every channel
+// the caller can see, across every guild. Scope is resolved once per search
+// (resolveSearchScope) and passed to the query as one channel-id array, because
+// "which channels can this user see" is a permission question involving roles and
+// per-channel overwrites, not a membership join. A channel the caller cannot see
+// is simply absent; asking for one by id returns an empty page rather than
+// PermissionDenied, so search is not an existence oracle. Pagination is a real
+// keyset over the snowflake id -- see MaxSearchScopeChannels for the cost
+// ceiling.
+//
+// # Link previews
+//
+// The send and edit paths extract URLs from message content and hand them to an
+// unfurler (see SetLinkPreviews); no network work happens on the request path.
+// The read paths decorate messages with the previews that have landed, filtered
+// by the guild's link_previews_enabled setting -- a flag that was stored and
+// never read by anything until now, so turning it off is newly meaningful and
+// hides existing previews as well as preventing new ones.
 package chat

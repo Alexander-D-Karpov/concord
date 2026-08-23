@@ -8,6 +8,7 @@ import (
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
 	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
+	unfurl "github.com/Alexander-D-Karpov/concord/internal/messaging/linkpreview"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/readtracking"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/typing"
 	"github.com/Alexander-D-Karpov/concord/internal/storage"
@@ -449,39 +450,48 @@ func (h *Handler) GetThread(ctx context.Context, req *chatv1.GetThreadRequest) (
 	}, nil
 }
 
-// SearchMessages handles the SearchMessages RPC, requiring room_id and query;
-// limit is clamped to (0,100] and defaults to 50.
+// SearchMessages handles the SearchMessages RPC.
+//
+// room_id is optional: without it the search covers every channel the caller can
+// see. query stays required -- an unfiltered "give me everything" scan across a
+// user's whole message history is not a search, and would have no index to use.
+// The service clamps limit and resolves scope; this method only translates.
 func (h *Handler) SearchMessages(ctx context.Context, req *chatv1.SearchMessagesRequest) (*chatv1.SearchMessagesResponse, error) {
-	if req.RoomId == "" || req.Query == "" {
-		return nil, errors.ToGRPCError(errors.BadRequest("room_id and query are required"))
+	if req.Query == "" {
+		return nil, errors.ToGRPCError(errors.BadRequest("query is required"))
 	}
 
-	limit := int(req.Limit)
-	if limit <= 0 || limit > 100 {
-		limit = 50
+	params := SearchParams{
+		RoomID:        req.RoomId,
+		Query:         req.Query,
+		AuthorID:      req.AuthorId,
+		HasAttachment: req.HasAttachment,
+		Cursor:        req.Cursor,
+		Limit:         int(req.Limit),
+	}
+	if req.SentAfter != nil {
+		t := req.SentAfter.AsTime()
+		params.SentAfter = &t
+	}
+	if req.SentBefore != nil {
+		t := req.SentBefore.AsTime()
+		params.SentBefore = &t
 	}
 
-	var beforeID *int64
-	if req.Before != "" {
-		id, err := strconv.ParseInt(req.Before, 10, 64)
-		if err == nil {
-			beforeID = &id
-		}
-	}
-
-	messages, hasMore, err := h.service.SearchMessages(ctx, req.RoomId, req.Query, beforeID, limit)
+	result, err := h.service.SearchMessages(ctx, params)
 	if err != nil {
 		return nil, errors.ToGRPCError(err)
 	}
 
-	protoMessages := make([]*commonv1.Message, len(messages))
-	for i, msg := range messages {
+	protoMessages := make([]*commonv1.Message, len(result.Messages))
+	for i, msg := range result.Messages {
 		protoMessages[i] = toProtoMessage(msg)
 	}
 
 	return &chatv1.SearchMessagesResponse{
-		Messages: protoMessages,
-		HasMore:  hasMore,
+		Messages:   protoMessages,
+		HasMore:    result.HasMore,
+		NextCursor: result.NextCursor,
 	}, nil
 }
 
@@ -626,13 +636,14 @@ func toProtoMessage(msg *Message) *commonv1.Message {
 	}
 
 	protoMsg := &commonv1.Message{
-		Id:         strconv.FormatInt(msg.ID, 10),
-		RoomId:     msg.RoomID.String(),
-		AuthorId:   msg.AuthorID.String(),
-		Content:    msg.Content,
-		CreatedAt:  timestamppb.New(msg.CreatedAt),
-		ReplyCount: msg.ReplyCount,
-		Pinned:     msg.Pinned,
+		Id:           strconv.FormatInt(msg.ID, 10),
+		RoomId:       msg.RoomID.String(),
+		AuthorId:     msg.AuthorID.String(),
+		Content:      msg.Content,
+		CreatedAt:    timestamppb.New(msg.CreatedAt),
+		ReplyCount:   msg.ReplyCount,
+		Pinned:       msg.Pinned,
+		LinkPreviews: unfurl.ProtoPreviews(msg.LinkPreviews),
 	}
 
 	if msg.EditedAt != nil {

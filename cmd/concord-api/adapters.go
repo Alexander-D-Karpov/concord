@@ -202,3 +202,11 @@ type blockCheckerAdapter struct{ svc *blocks.Service }
 func (b blockCheckerAdapter) IsBlockedEither(ctx context.Context, a, other uuid.UUID) (bool, error) {
 	return b.svc.IsBlocked(ctx, a, other)
 }
+
+// Link-preview pool sizing. The queue is deliberately shallow and the enqueue is
+// non-blocking: a burst of link-heavy messages should drop previews, never add
+// latency to the sends that produced them.
+const (
+	linkPreviewWorkers   = 4
+	linkPreviewQueueSize = 256
+)

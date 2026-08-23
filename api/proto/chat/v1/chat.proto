@@ -117,15 +117,46 @@ message GetThreadResponse {
 }
 
 message SearchMessagesRequest {
+  // Optional. Empty searches every channel the caller can currently see, across
+  // every guild they belong to. A room_id the caller cannot see returns an empty
+  // page rather than PermissionDenied, so search never confirms that a channel
+  // exists.
   string room_id = 1;
+
+  // Full-text query. It still understands the "from:<handle>" token, which is
+  // equivalent to (and overridden by) author_id.
   string query = 2;
-  string before = 3;
+
   int32 limit = 4;
+
+  // Only messages written by this user.
+  string author_id = 5;
+
+  // Only messages carrying at least one attachment.
+  bool has_attachment = 6;
+
+  // Inclusive lower / exclusive upper bound on the message timestamp.
+  google.protobuf.Timestamp sent_after = 7;
+  google.protobuf.Timestamp sent_before = 8;
+
+  // Opaque keyset cursor. Pass the previous response's next_cursor; anything
+  // else is rejected as InvalidArgument.
+  string cursor = 9;
+
+  // Tag 3 held `before`, a message-id cursor the server accepted and then
+  // silently ignored -- every page of a paginated search returned page one.
+  // `cursor` replaces it, and the old name is burned so a stale client cannot
+  // set it and appear to work.
+  reserved 3;
+  reserved "before";
 }
 
 message SearchMessagesResponse {
   repeated concord.common.v1.Message messages = 1;
   bool has_more = 2;
+
+  // Cursor for the next page; empty when has_more is false.
+  string next_cursor = 3;
 }
 
 message ListMessagesSinceRequest {
@@ -253,9 +284,18 @@ service ChatService {
     };
   }
 
+  // SearchMessages searches message history. With room_id set it searches that
+  // one channel; without it, every channel the caller can see.
+  //
+  // The global form needs a route with no room_id in the path, so that is the
+  // primary binding; the old per-room URL is kept as an additional binding so
+  // existing callers keep working.
   rpc SearchMessages(SearchMessagesRequest) returns (SearchMessagesResponse) {
     option (google.api.http) = {
-      get: "/v1/rooms/{room_id}/messages/search"
+      get: "/v1/messages/search"
+      additional_bindings {
+        get: "/v1/rooms/{room_id}/messages/search"
+      }
     };
   }
 

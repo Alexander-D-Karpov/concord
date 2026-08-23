@@ -22,12 +22,31 @@ message ForwardMessagesResponse {
   repeated concord.common.v1.Message messages = 1;
 }
 
+// ScheduledAttachment is one file to attach to a scheduled message. The bytes
+// arrive inline exactly as they do for a live upload, and are written to storage
+// at schedule time -- keeping a 50MB blob in the scheduled_messages row until
+// delivery was rejected.
+//
+// It deliberately does not reuse chat.v1.UploadAttachment: that would make the
+// features wire surface depend on the chat one for a three-field struct.
+message ScheduledAttachment {
+  bytes data = 1;
+  string filename = 2;
+  string content_type = 3;
+}
+
 message ScheduleMessageRequest {
   string room_id = 1;
   string channel_id = 2;
   string content = 3;
   string reply_to_id = 4;
   google.protobuf.Timestamp scheduled_for = 5;
+
+  // Everything below exists so a scheduled message can be delivered through the
+  // same send path as a live one instead of a stripped-down insert.
+  repeated ScheduledAttachment attachments = 6;
+  repeated string mention_user_ids = 7;
+  string sticker_id = 8;
 }
 
 message GetScheduledMessagesRequest {
@@ -185,10 +204,79 @@ message SearchGifResponse {
   string next_offset = 2;
 }
 
+// GetStickerPacksRequest asks for the packs in the caller's own library. It is
+// deliberately distinct from ListStickerPacks, which browses a guild's packs.
 message GetStickerPacksRequest {}
 
 message GetStickerPacksResponse {
   repeated concord.common.v1.StickerPack packs = 1;
+}
+
+// ListStickerPacksRequest browses the packs a guild owns. Empty guild_id lists
+// the caller's own user-owned packs.
+message ListStickerPacksRequest {
+  string guild_id = 1;
+}
+
+message ListStickerPacksResponse {
+  repeated concord.common.v1.StickerPack packs = 1;
+}
+
+// CreateStickerPackRequest creates an empty pack. A non-empty guild_id requires
+// MANAGE_EXPRESSIONS in that guild; an empty one creates a pack owned by the
+// caller.
+message CreateStickerPackRequest {
+  string guild_id = 1;
+  string name = 2;
+  string description = 3;
+}
+
+message DeleteStickerPackRequest {
+  string pack_id = 1;
+}
+
+// UploadStickerRequest adds one sticker to a pack. The bytes arrive inline, as
+// they do for a message attachment; content_type must be image/png, image/webp
+// or image/gif and the payload is capped far below the generic image limit.
+message UploadStickerRequest {
+  string pack_id = 1;
+  string name = 2;
+  string tags = 3;
+  bytes data = 4;
+  string content_type = 5;
+}
+
+message DeleteStickerRequest {
+  string sticker_id = 1;
+}
+
+message AddStickerPackToLibraryRequest {
+  string pack_id = 1;
+}
+
+message RemoveStickerPackFromLibraryRequest {
+  string pack_id = 1;
+}
+
+// CreateCustomEmojiRequest uploads a guild emoji. An empty guild_id creates an
+// instance-wide emoji and is restricted to instance admins.
+message CreateCustomEmojiRequest {
+  string guild_id = 1;
+  string name = 2;
+  bytes data = 3;
+  string content_type = 4;
+}
+
+message DeleteCustomEmojiRequest {
+  string emoji_id = 1;
+}
+
+message ListCustomEmojisRequest {
+  string guild_id = 1;
+}
+
+message ListCustomEmojisResponse {
+  repeated concord.common.v1.CustomEmoji emojis = 1;
 }
 
 message SetSlowModeRequest {
@@ -262,6 +350,36 @@ service FeaturesService {
   }
   rpc GetStickerPacks(GetStickerPacksRequest) returns (GetStickerPacksResponse) {
     option (google.api.http) = { get: "/v1/stickers" };
+  }
+  rpc ListStickerPacks(ListStickerPacksRequest) returns (ListStickerPacksResponse) {
+    option (google.api.http) = { get: "/v1/stickers/packs" };
+  }
+  rpc CreateStickerPack(CreateStickerPackRequest) returns (concord.common.v1.StickerPack) {
+    option (google.api.http) = { post: "/v1/stickers/packs" body: "*" };
+  }
+  rpc DeleteStickerPack(DeleteStickerPackRequest) returns (google.protobuf.Empty) {
+    option (google.api.http) = { delete: "/v1/stickers/packs/{pack_id}" };
+  }
+  rpc UploadSticker(UploadStickerRequest) returns (concord.common.v1.Sticker) {
+    option (google.api.http) = { post: "/v1/stickers/packs/{pack_id}/stickers" body: "*" };
+  }
+  rpc DeleteSticker(DeleteStickerRequest) returns (google.protobuf.Empty) {
+    option (google.api.http) = { delete: "/v1/stickers/{sticker_id}" };
+  }
+  rpc AddStickerPackToLibrary(AddStickerPackToLibraryRequest) returns (google.protobuf.Empty) {
+    option (google.api.http) = { put: "/v1/stickers/library/{pack_id}" body: "*" };
+  }
+  rpc RemoveStickerPackFromLibrary(RemoveStickerPackFromLibraryRequest) returns (google.protobuf.Empty) {
+    option (google.api.http) = { delete: "/v1/stickers/library/{pack_id}" };
+  }
+  rpc ListCustomEmojis(ListCustomEmojisRequest) returns (ListCustomEmojisResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/emojis" };
+  }
+  rpc CreateCustomEmoji(CreateCustomEmojiRequest) returns (concord.common.v1.CustomEmoji) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/emojis" body: "*" };
+  }
+  rpc DeleteCustomEmoji(DeleteCustomEmojiRequest) returns (google.protobuf.Empty) {
+    option (google.api.http) = { delete: "/v1/emojis/{emoji_id}" };
   }
   rpc SetSlowMode(SetSlowModeRequest) returns (google.protobuf.Empty) {
     option (google.api.http) = { put: "/v1/rooms/{room_id}/slowmode" body: "*" };

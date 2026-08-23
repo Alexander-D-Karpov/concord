@@ -54,6 +54,9 @@ type Service struct {
 	push       MessagePusher
 	perms      perms.Checker
 	blocks     *blocks.Service
+
+	previewQueue PreviewEnqueuer
+	previewStore PreviewStore
 }
 
 // SetPusher installs the push notifier used to notify room members of new messages.
@@ -304,6 +307,11 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 		return nil, errors.Internal("failed to create message", err)
 	}
 
+	// Link previews are handed off here and never awaited. queuePreviews does a
+	// regexp scan and a non-blocking channel send; the HTTP fetch happens on a
+	// worker. Nothing below this line, and nothing the caller sees, depends on it.
+	s.queuePreviews(roomUUID, msg.ID, msg.Content, settings.LinkPreviewsEnabled)
+
 	// Mentions are resolved against the author's already-resolved permissions, so
 	// @everyone/@here and role pings are gated without a second permission query
 	// that could disagree with the one that authorized the send.
@@ -444,6 +452,7 @@ func (s *Service) GetMessage(ctx context.Context, roomID string, messageID int64
 			if cached.RoomID != roomUUID {
 				return nil, errors.NotFound("message not found in this room")
 			}
+			s.attachPreviews(ctx, s.previewsEnabledFor(ctx, roomUUID), &cached)
 			return &cached, nil
 		}
 		if err != nil && err != cache.ErrCacheMiss {
@@ -460,9 +469,14 @@ func (s *Service) GetMessage(ctx context.Context, roomID string, messageID int64
 		return nil, errors.NotFound("message not found in this room")
 	}
 
+	// Cache the undecorated message, then decorate the copy that is returned. A
+	// message is cached the moment it is first read, which for a fresh send is
+	// before its previews have landed; storing the decorated object would freeze
+	// that empty list for the whole TTL.
 	if s.cache != nil {
 		_ = s.cache.Set(ctx, cacheKey, msg, messageCacheTTL)
 	}
+	s.attachPreviews(ctx, s.previewsEnabledFor(ctx, roomUUID), msg)
 
 	return msg, nil
 }
@@ -522,6 +536,11 @@ func (s *Service) EditMessage(ctx context.Context, roomID string, messageID int6
 		cacheKey := fmt.Sprintf("msg:%d", messageID)
 		_ = s.cache.Invalidate(ctx, cacheKey)
 	}
+
+	// The edited text may have gained, lost or changed links, so the old previews
+	// are dropped and the new content is re-extracted. Same handoff as the send
+	// path: no network work happens here.
+	s.requeuePreviewsAfterEdit(ctx, msg.RoomID, messageID, msg.Content, settings.LinkPreviewsEnabled)
 
 	if s.hub != nil {
 		go s.hub.BroadcastToRoom(roomID, &streamv1.ServerEvent{
@@ -648,6 +667,8 @@ func (s *Service) ListMessages(ctx context.Context, roomID string, beforeID, aft
 	if hasMore {
 		messages = messages[:limit]
 	}
+
+	s.attachPreviews(ctx, s.previewsEnabledFor(ctx, roomUUID), messages...)
 
 	return messages, hasMore, nil
 }
@@ -882,10 +903,13 @@ func (s *Service) ListPinnedMessages(ctx context.Context, roomID string) ([]*Mes
 		return nil, errors.Forbidden("not a room member")
 	}
 
+	previews := s.previewsEnabledFor(ctx, roomUUID)
+
 	if s.cache != nil {
 		key := fmt.Sprintf("room:pinned:%s", roomID)
 		var cached []*Message
 		if err := s.cache.Get(ctx, key, &cached); err == nil {
+			s.attachPreviews(ctx, previews, cached...)
 			return cached, nil
 		}
 		msgs, err := s.repo.ListPinnedMessages(ctx, roomUUID)
@@ -893,9 +917,15 @@ func (s *Service) ListPinnedMessages(ctx context.Context, roomID string) ([]*Mes
 			return nil, err
 		}
 		_ = s.cache.Set(ctx, key, msgs, pinnedTTL)
+		s.attachPreviews(ctx, previews, msgs...)
 		return msgs, nil
 	}
-	return s.repo.ListPinnedMessages(ctx, roomUUID)
+	msgs, err := s.repo.ListPinnedMessages(ctx, roomUUID)
+	if err != nil {
+		return nil, err
+	}
+	s.attachPreviews(ctx, previews, msgs...)
+	return msgs, nil
 }
 
 // GetThread returns a parent message and a page of its replies for a room
@@ -953,43 +983,111 @@ func (s *Service) GetThread(ctx context.Context, roomID string, parentMessageID 
 		replies = replies[:limit]
 	}
 
+	// One batch for the parent and its replies. The slice is built fresh rather
+	// than appended to replies, whose backing array still has room for the
+	// over-fetched element that was just trimmed off.
+	page := make([]*Message, 0, len(replies)+1)
+	page = append(page, parent)
+	page = append(page, replies...)
+	s.attachPreviews(ctx, s.previewsEnabledFor(ctx, roomUUID), page...)
+
 	return parent, replies, hasMore, nil
 }
 
-// SearchMessages runs a full-text search within a room for a member of it,
-// over-fetching by one to compute hasMore. The beforeID parameter is currently
-// unused by the underlying repo search.
-func (s *Service) SearchMessages(ctx context.Context, roomID, query string, beforeID *int64, limit int) ([]*Message, bool, error) {
+// SearchParams is the input to SearchMessages. Every field except Query is
+// optional; a bare Query searches everything the caller can see.
+type SearchParams struct {
+	// RoomID limits the search to one channel. Empty searches every channel the
+	// caller can see, across every guild they belong to.
+	RoomID string
+	// Query is the full-text query. It still honours a "from:<handle>" token,
+	// which AuthorID overrides when both are given.
+	Query string
+	// AuthorID restricts results to one author.
+	AuthorID string
+	// HasAttachment restricts results to messages with at least one attachment.
+	HasAttachment bool
+	// SentAfter / SentBefore bound the message timestamp: inclusive lower,
+	// exclusive upper.
+	SentAfter  *time.Time
+	SentBefore *time.Time
+	// Cursor is an opaque page token from a previous SearchResult.NextCursor.
+	Cursor string
+	// Limit is clamped to (0,100] and defaults to 50.
+	Limit int
+}
+
+// SearchResult is one page of search hits plus the token for the next one.
+type SearchResult struct {
+	Messages   []*Message
+	HasMore    bool
+	NextCursor string
+}
+
+// SearchMessages runs a full-text search over the messages the caller can
+// actually read.
+//
+// Scope is a permission question, not a membership question, and it is answered
+// exactly once per search: resolveSearchScope turns the caller's guilds into the
+// set of channels where they hold VIEW_CHANNEL, and that set goes into the query
+// as a single `room_id = ANY(...)`. Resolving per result row would be both slower
+// and wrong-shaped -- the set has to be known before the rows are chosen, or the
+// keyset cursor cannot be applied to it. See MaxSearchScopeChannels for the cost
+// ceiling.
+//
+// A channel the caller cannot see is absent from the results; asking for one by
+// id returns an empty page rather than PermissionDenied, so search cannot be used
+// to probe whether a private channel exists.
+//
+// Pagination is a real keyset over the snowflake id. The previous implementation
+// accepted a `before` cursor and passed it to a repository method that had no
+// cursor parameter at all, so every page of a paginated search returned page one.
+func (s *Service) SearchMessages(ctx context.Context, p SearchParams) (*SearchResult, error) {
 	userID := interceptor.GetUserID(ctx)
 	if userID == "" {
-		return nil, false, errors.Unauthorized("user not authenticated")
+		return nil, errors.Unauthorized("user not authenticated")
 	}
-
-	roomUUID, err := uuid.Parse(roomID)
-	if err != nil {
-		return nil, false, errors.BadRequest("invalid room id")
-	}
-
 	userUUID, err := uuid.Parse(userID)
 	if err != nil {
-		return nil, false, errors.BadRequest("invalid user id")
+		return nil, errors.BadRequest("invalid user id")
 	}
 
-	ok, err := s.isMember(ctx, roomUUID, userUUID)
-	if err != nil {
-		return nil, false, errors.Internal("membership check failed", err)
-	}
-	if !ok {
-		return nil, false, errors.Forbidden("not a room member")
-	}
-
+	limit := p.Limit
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
 
-	messages, err := s.repo.Search(ctx, roomUUID, query, limit+1)
+	filter := SearchFilter{
+		HasAttachment: p.HasAttachment,
+		SentAfter:     p.SentAfter,
+		SentBefore:    p.SentBefore,
+	}
+	if p.AuthorID != "" {
+		authorUUID, err := uuid.Parse(p.AuthorID)
+		if err != nil {
+			return nil, errors.BadRequest("invalid author id")
+		}
+		filter.AuthorID = &authorUUID
+	}
+	if p.Cursor != "" {
+		beforeID, err := decodeSearchCursor(p.Cursor)
+		if err != nil {
+			return nil, err
+		}
+		filter.BeforeID = &beforeID
+	}
+
+	scope, err := s.searchScope(ctx, userUUID, p.RoomID)
 	if err != nil {
-		return nil, false, err
+		return nil, err
+	}
+	if len(scope) == 0 {
+		return &SearchResult{}, nil
+	}
+
+	messages, err := s.repo.SearchGlobal(ctx, scope, p.Query, filter, limit+1)
+	if err != nil {
+		return nil, errors.Internal("search failed", err)
 	}
 
 	hasMore := len(messages) > limit
@@ -997,7 +1095,67 @@ func (s *Service) SearchMessages(ctx context.Context, roomID, query string, befo
 		messages = messages[:limit]
 	}
 
-	return messages, hasMore, nil
+	s.attachPreviewsAcrossRooms(ctx, messages)
+
+	out := &SearchResult{Messages: messages, HasMore: hasMore}
+	if hasMore && len(messages) > 0 {
+		out.NextCursor = encodeSearchCursor(messages[len(messages)-1].ID)
+	}
+	return out, nil
+}
+
+// searchScope resolves the channel set one search runs over: either the single
+// requested channel (when the caller can see it) or every channel they can see.
+//
+// The single-channel case skips resolveSearchScope entirely. Enumerating every
+// guild the caller belongs to in order to answer a question about one known
+// channel would be strictly more work for the same answer.
+func (s *Service) searchScope(ctx context.Context, userID uuid.UUID, roomID string) ([]uuid.UUID, error) {
+	if roomID == "" {
+		return s.resolveSearchScope(ctx, userID)
+	}
+
+	roomUUID, err := uuid.Parse(roomID)
+	if err != nil {
+		return nil, errors.BadRequest("invalid room id")
+	}
+	pc, err := s.checker()
+	if err != nil {
+		return nil, err
+	}
+	bits, err := pc.Channel(ctx, roomUUID, userID)
+	if err != nil {
+		// NotFound for a channel that does not exist, which is indistinguishable
+		// from one the caller may not know about: both are an empty page.
+		if errors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !bits.Has(permissions.ViewChannel) {
+		return nil, nil
+	}
+	return []uuid.UUID{roomUUID}, nil
+}
+
+// attachPreviewsAcrossRooms decorates search hits, which unlike every other read
+// path may span several guilds and therefore several link_previews_enabled
+// settings.
+//
+// The per-channel setting lookup is memoized within the call, so a page of 50
+// hits from three channels costs three lookups (each itself a cached read), not
+// fifty.
+func (s *Service) attachPreviewsAcrossRooms(ctx context.Context, messages []*Message) {
+	if s.previewStore == nil || len(messages) == 0 {
+		return
+	}
+	byRoom := make(map[uuid.UUID][]*Message, 4)
+	for _, m := range messages {
+		byRoom[m.RoomID] = append(byRoom[m.RoomID], m)
+	}
+	for roomID, msgs := range byRoom {
+		s.attachPreviews(ctx, s.previewsEnabledFor(ctx, roomID), msgs...)
+	}
 }
 
 // GetEditHistory returns the recorded prior versions of a message for a room

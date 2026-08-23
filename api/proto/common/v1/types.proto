@@ -185,6 +185,33 @@ message Message {
   optional bool reply_mention_author = 17;
   int32 edit_count = 18;
   Poll poll = 19;
+
+  // Previews for the links in content. Populated asynchronously after the send,
+  // so a MessageCreated event normally carries none and a later MessageEdited
+  // event carries them. Suppressed previews are never included, and the whole
+  // list is empty when the guild has link previews turned off.
+  repeated LinkPreview link_previews = 20;
+
+  // The sticker this message carries, if any. At most one: a message_stickers
+  // join table was rejected because a single nullable FK avoids an extra batch
+  // load in every message read path.
+  Sticker sticker = 21;
+}
+
+// LinkPreview is the OpenGraph/meta metadata unfurled from one URL in a message.
+// Every field except url may be empty: a page that declares no usable metadata
+// still yields a preview, just a bare one.
+message LinkPreview {
+  // Hex SHA-256 of the normalized URL. It is both the cache key and the handle a
+  // client passes to SuppressLinkPreview, which is why it is on the wire at all.
+  string url_hash = 1;
+  string url = 2;
+  string title = 3;
+  string description = 4;
+  string image_url = 5;
+  string site_name = 6;
+  string favicon_url = 7;
+  string video_url = 8;
 }
 
 message MessageAttachment {
@@ -295,12 +322,24 @@ message NotificationOverride {
   bool suppress_everyone = 5;
 }
 
+// StickerPack is a named collection of stickers. It is owned either by a guild
+// (guild_id set, managed under MANAGE_EXPRESSIONS) or by the user who created
+// it (guild_id empty), and users add packs to a personal library to send from.
 message StickerPack {
   string id = 1;
   string name = 2;
   string description = 3;
   string creator_id = 4;
   repeated Sticker stickers = 5;
+
+  // Owning guild, empty for a user-owned pack.
+  string guild_id = 6;
+
+  // True when the requesting caller has this pack in their library, so a browse
+  // response can render the add/remove affordance without a second call.
+  bool in_library = 7;
+
+  google.protobuf.Timestamp created_at = 8;
 }
 
 message Sticker {
@@ -308,10 +347,38 @@ message Sticker {
   string pack_id = 2;
   string name = 3;
   string tags = 4;
+
+  // 1 = image/png, 2 = image/webp, 3 = image/gif. Redundant with content_type
+  // and kept only because it is already on the wire; the database pins the two
+  // together (see migration 031).
   int32 format_type = 5;
+
   string file_url = 6;
   int32 width = 7;
   int32 height = 8;
+  string content_type = 9;
+
+  // False hides the sticker from pickers and refuses new sends without
+  // rewriting the messages that already carry it.
+  bool available = 10;
+}
+
+// CustomEmoji is a guild-uploaded image usable in message content (as :name:,
+// stored resolved as <:name:id>) and as a reaction (as "custom:<id>").
+//
+// guild_id empty means an instance-wide emoji, which only an instance admin can
+// create. Using an emoji from a guild other than the message's requires
+// USE_EXTERNAL_EMOJI.
+message CustomEmoji {
+  string id = 1;
+  string guild_id = 2;
+  string name = 3;
+  string file_url = 4;
+  string content_type = 5;
+  bool animated = 6;
+  string creator_id = 7;
+  bool available = 8;
+  google.protobuf.Timestamp created_at = 9;
 }
 
 message MediaItem {

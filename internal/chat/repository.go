@@ -10,6 +10,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/infra"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/editing"
+	unfurl "github.com/Alexander-D-Karpov/concord/internal/messaging/linkpreview"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/media"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/message"
 	"github.com/google/uuid"
@@ -36,6 +37,12 @@ type Message struct {
 	Reactions   []Reaction
 	Attachments []Attachment
 	Mentions    []uuid.UUID
+
+	// LinkPreviews is populated by the service's read paths, not by the
+	// repository: previews live in their own tables owned by the unfurl package,
+	// and threading them through message.Core would put another package's schema
+	// into this one's select list.
+	LinkPreviews []unfurl.CacheRow
 
 	ForwardFromUserID   *uuid.UUID
 	ForwardFromUserName *string
@@ -307,32 +314,127 @@ func (r *Repository) GetThreadReplies(ctx context.Context, parentID int64, limit
 	return out, nil
 }
 
-// Search runs a full-text search within a room. The raw query is split by
-// parseSearchQuery into an optional "from:handle" author filter and the
-// remaining text, which is matched against the message search vector via
-// plainto_tsquery. Deleted messages are excluded; results are newest-first.
-func (r *Repository) Search(ctx context.Context, roomID uuid.UUID, query string, limit int) ([]*Message, error) {
+// ListCandidateChannels returns the message-bearing channels of every guild the
+// caller belongs to (or owns), newest guild-then-channel order, capped at limit.
+//
+// It is the cheap half of scope resolution: one query, one row per channel, and
+// the has_overwrites flag that lets the service answer most channels from a
+// single cached guild-level permission lookup instead of one lookup each. It
+// deliberately answers "which channels could this user possibly see", not "which
+// can they see" -- the second question belongs to internal/perms.
+//
+// Voice, stage and category channels are excluded because messages cannot exist
+// in them, so including them would inflate the candidate set (and the permission
+// work) with rows that can never match.
+func (r *Repository) ListCandidateChannels(ctx context.Context, userID uuid.UUID, limit int) ([]CandidateChannel, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT c.id,
+		       c.guild_id,
+		       EXISTS (SELECT 1 FROM channel_overwrites o WHERE o.channel_id = c.id)
+		FROM channels c
+		JOIN guilds g ON g.id = c.guild_id AND g.deleted_at IS NULL
+		WHERE c.deleted_at IS NULL
+		  AND c.type IN (0, 2, 5)
+		  AND (g.owner_id = $1
+		       OR EXISTS (SELECT 1 FROM guild_members gm
+		                  WHERE gm.guild_id = c.guild_id AND gm.user_id = $1))
+		ORDER BY c.guild_id, c.id
+		LIMIT $2
+	`, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []CandidateChannel
+	for rows.Next() {
+		var c CandidateChannel
+		if err := rows.Scan(&c.ID, &c.GuildID, &c.HasOverwrites); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// SearchFilter narrows a search beyond its full-text query. Every field is
+// optional; a zero SearchFilter means "no extra narrowing".
+type SearchFilter struct {
+	// AuthorID restricts results to one author. It takes precedence over a
+	// "from:<handle>" token in the query text.
+	AuthorID *uuid.UUID
+	// HasAttachment restricts results to messages carrying at least one file.
+	HasAttachment bool
+	// SentAfter is an inclusive lower bound on created_at.
+	SentAfter *time.Time
+	// SentBefore is an exclusive upper bound on created_at.
+	SentBefore *time.Time
+	// BeforeID is the keyset cursor: only messages with a strictly smaller
+	// snowflake are returned.
+	BeforeID *int64
+}
+
+// SearchGlobal runs a full-text search across an explicit set of channels.
+//
+// channelIDs is the caller's already-resolved accessible set and is never derived
+// inside this query. Keeping the permission decision out of the SQL is deliberate:
+// an EXISTS subquery over membership would hard-code one authorization model into
+// the query plan, and would have to be rewritten every time that model changes --
+// which it already has once, when rooms became guild channels with per-channel
+// overwrites. An empty set returns no rows without touching the database.
+//
+// Ordering is strictly `id DESC`. Snowflakes are globally time-ordered, so
+// `id < cursor` is a correct and complete keyset predicate: no offsets, no
+// duplicate rows when a message is inserted mid-pagination, and no rows skipped
+// when one is deleted. Ranking by ts_rank was rejected precisely because it makes
+// a stable cursor impossible without materializing the entire result set.
+func (r *Repository) SearchGlobal(ctx context.Context, channelIDs []uuid.UUID, query string, f SearchFilter, limit int) ([]*Message, error) {
+	if len(channelIDs) == 0 {
+		return nil, nil
+	}
 	parsed := parseSearchQuery(query)
 
-	conditions := []string{"m.room_id = $1", "m.deleted_at IS NULL"}
-	args := []any{roomID}
+	conditions := []string{"m.room_id = ANY($1)", "m.deleted_at IS NULL"}
+	args := []any{channelIDs}
 	argIdx := 2
 
-	if parsed.FTSQuery != "" {
-		conditions = append(conditions, fmt.Sprintf("m.search_vector @@ plainto_tsquery('simple', $%d)", argIdx))
-		args = append(args, parsed.FTSQuery)
+	// next appends an argument and returns its placeholder.
+	next := func(v any) string {
+		args = append(args, v)
+		p := fmt.Sprintf("$%d", argIdx)
 		argIdx++
-	}
-	if parsed.FromHandle != "" {
-		conditions = append(conditions, fmt.Sprintf(
-			"m.author_id = (SELECT id FROM users WHERE lower(handle) = lower($%d) LIMIT 1)", argIdx))
-		args = append(args, parsed.FromHandle)
-		argIdx++
+		return p
 	}
 
-	q := fmt.Sprintf(`SELECT %s FROM %s m WHERE %s ORDER BY m.id DESC LIMIT $%d`,
-		r.core.SelectColumns(), r.core.MessagesTable(), strings.Join(conditions, " AND "), argIdx)
-	args = append(args, limit)
+	if parsed.FTSQuery != "" {
+		conditions = append(conditions,
+			fmt.Sprintf("m.search_vector @@ plainto_tsquery('simple', %s)", next(parsed.FTSQuery)))
+	}
+	switch {
+	case f.AuthorID != nil:
+		conditions = append(conditions, fmt.Sprintf("m.author_id = %s", next(*f.AuthorID)))
+	case parsed.FromHandle != "":
+		conditions = append(conditions, fmt.Sprintf(
+			"m.author_id = (SELECT id FROM users WHERE lower(handle) = lower(%s) LIMIT 1)",
+			next(parsed.FromHandle)))
+	}
+	if f.BeforeID != nil {
+		conditions = append(conditions, fmt.Sprintf("m.id < %s", next(*f.BeforeID)))
+	}
+	if f.SentAfter != nil {
+		conditions = append(conditions, fmt.Sprintf("m.created_at >= %s", next(*f.SentAfter)))
+	}
+	if f.SentBefore != nil {
+		conditions = append(conditions, fmt.Sprintf("m.created_at < %s", next(*f.SentBefore)))
+	}
+	if f.HasAttachment {
+		conditions = append(conditions,
+			"EXISTS (SELECT 1 FROM message_attachments a WHERE a.message_id = m.id)")
+	}
+
+	q := fmt.Sprintf(`SELECT %s FROM %s m WHERE %s ORDER BY m.id DESC LIMIT %s`,
+		r.core.SelectColumns(), r.core.MessagesTable(),
+		strings.Join(conditions, " AND "), next(limit))
 
 	cs, err := r.core.QueryAndLoad(ctx, q, true, args...)
 	if err != nil {

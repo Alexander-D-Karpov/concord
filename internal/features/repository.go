@@ -2,6 +2,7 @@ package features
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -105,27 +106,112 @@ type ScheduledMessageRow struct {
 	Status       string
 	CreatedAt    time.Time
 	AttemptCount int
+
+	// The payload a live send would carry. Before migration 033 a scheduled
+	// message could hold none of it, which is why delivery could not go through
+	// the real send path.
+	MentionUserIDs []uuid.UUID
+	StickerID      *uuid.UUID
+	Attachments    []SendAttachment
+}
+
+// SendAttachment is one already-uploaded file to replay into a delivery.
+//
+// The bytes are written to storage at schedule time and only this metadata is
+// kept on the row: parking a 50MB blob in Postgres for every pending message was
+// rejected. The JSON tags are the on-disk contract for
+// scheduled_messages.attachments_json.
+type SendAttachment struct {
+	URL         string `json:"url"`
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type"`
+	Size        int64  `json:"size"`
+	Width       int    `json:"width"`
+	Height      int    `json:"height"`
+}
+
+// ScheduledMessageInput is everything ScheduleMessage persists.
+//
+// It is a struct rather than a positional argument list because the column set
+// grew past the point where a caller could get the order right by reading the
+// call site — the previous six-argument form already mixed two nullable UUID
+// pointers with a nullable int64.
+type ScheduledMessageInput struct {
+	RoomID         *uuid.UUID
+	ChannelID      *uuid.UUID
+	AuthorID       uuid.UUID
+	Content        string
+	ReplyToID      *int64
+	ScheduledFor   time.Time
+	MentionUserIDs []uuid.UUID
+	StickerID      *uuid.UUID
+	Attachments    []SendAttachment
 }
 
 // InsertScheduledMessage creates a pending scheduled message and returns its
 // generated id and created_at.
-func (r *Repository) InsertScheduledMessage(ctx context.Context, roomID, channelID *uuid.UUID, authorID uuid.UUID, content string, replyToID *int64, scheduledFor time.Time) (int64, time.Time, error) {
+func (r *Repository) InsertScheduledMessage(ctx context.Context, in ScheduledMessageInput) (int64, time.Time, error) {
+	attachments, err := marshalAttachments(in.Attachments)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	mentions := in.MentionUserIDs
+	if mentions == nil {
+		// The column is NOT NULL DEFAULT '{}'; a nil slice would encode as SQL
+		// NULL and violate it.
+		mentions = []uuid.UUID{}
+	}
+
 	var id int64
 	var createdAt time.Time
-	err := r.pool.QueryRow(ctx,
-		`INSERT INTO scheduled_messages (room_id, channel_id, author_id, content, reply_to_id, scheduled_for)
-		 VALUES ($1,$2,$3,$4,$5,$6)
+	err = r.pool.QueryRow(ctx,
+		`INSERT INTO scheduled_messages
+		     (room_id, channel_id, author_id, content, reply_to_id, scheduled_for,
+		      mention_user_ids, sticker_id, attachments_json)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 		 RETURNING id, created_at`,
-		roomID, channelID, authorID, content, replyToID, scheduledFor,
+		in.RoomID, in.ChannelID, in.AuthorID, in.Content, in.ReplyToID, in.ScheduledFor,
+		mentions, in.StickerID, attachments,
 	).Scan(&id, &createdAt)
 	return id, createdAt, err
 }
 
+// marshalAttachments encodes an attachment list for attachments_json, returning
+// nil (SQL NULL) for an empty list so an untouched row stays untouched.
+func marshalAttachments(atts []SendAttachment) ([]byte, error) {
+	if len(atts) == 0 {
+		return nil, nil
+	}
+	b, err := json.Marshal(atts)
+	if err != nil {
+		return nil, fmt.Errorf("encode scheduled attachments: %w", err)
+	}
+	return b, nil
+}
+
+// unmarshalAttachments decodes attachments_json. A NULL or empty column yields
+// no attachments, not an error.
+func unmarshalAttachments(raw []byte) ([]SendAttachment, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var out []SendAttachment
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode scheduled attachments: %w", err)
+	}
+	return out, nil
+}
+
 // ListScheduledMessages returns the author's pending scheduled messages, optionally
 // filtered to a room or channel (room takes precedence if both are set), ordered by
-// scheduled_for ascending. Rows that fail to scan are skipped rather than aborting.
+// scheduled_for ascending.
+//
+// A scan failure is returned, not skipped: silently dropping the row turns a
+// schema mismatch into "you have no scheduled messages", which is the hardest
+// possible way to notice one.
 func (r *Repository) ListScheduledMessages(ctx context.Context, authorID uuid.UUID, roomID, channelID *uuid.UUID) ([]ScheduledMessageRow, error) {
-	query := `SELECT id, room_id, channel_id, content, reply_to_id, scheduled_for, status, created_at
+	query := `SELECT id, room_id, channel_id, content, reply_to_id, scheduled_for, status, created_at,
+	                 mention_user_ids, sticker_id, attachments_json
 			  FROM scheduled_messages WHERE author_id = $1 AND status = 'pending'`
 	args := []interface{}{authorID}
 
@@ -148,13 +234,19 @@ func (r *Repository) ListScheduledMessages(ctx context.Context, authorID uuid.UU
 	var result []ScheduledMessageRow
 	for rows.Next() {
 		var row ScheduledMessageRow
-		if err := rows.Scan(&row.ID, &row.RoomID, &row.ChannelID, &row.Content, &row.ReplyToID, &row.ScheduledFor, &row.Status, &row.CreatedAt); err != nil {
-			continue
+		var attachments []byte
+		if err := rows.Scan(&row.ID, &row.RoomID, &row.ChannelID, &row.Content, &row.ReplyToID,
+			&row.ScheduledFor, &row.Status, &row.CreatedAt,
+			&row.MentionUserIDs, &row.StickerID, &attachments); err != nil {
+			return nil, fmt.Errorf("scan scheduled message: %w", err)
+		}
+		if row.Attachments, err = unmarshalAttachments(attachments); err != nil {
+			return nil, err
 		}
 		row.AuthorID = authorID
 		result = append(result, row)
 	}
-	return result, nil
+	return result, rows.Err()
 }
 
 // UpdateScheduledMessage edits the content and scheduled time of a pending message
@@ -184,6 +276,7 @@ func (r *Repository) CancelScheduledMessage(ctx context.Context, id int64, autho
 // and increments attempt_count. Returns (nil, nil) when nothing is due.
 func (r *Repository) ClaimNextScheduledMessage(ctx context.Context) (*ScheduledMessageRow, error) {
 	var row ScheduledMessageRow
+	var attachments []byte
 	err := r.pool.QueryRow(ctx, `
 		WITH next_job AS (
 			SELECT id
@@ -198,12 +291,17 @@ func (r *Repository) ClaimNextScheduledMessage(ctx context.Context) (*ScheduledM
 		    attempt_count = sm.attempt_count + 1, updated_at = NOW()
 		FROM next_job
 		WHERE sm.id = next_job.id
-		RETURNING sm.id, sm.room_id, sm.channel_id, sm.author_id, sm.content, sm.reply_to_id, sm.attempt_count
-	`).Scan(&row.ID, &row.RoomID, &row.ChannelID, &row.AuthorID, &row.Content, &row.ReplyToID, &row.AttemptCount)
+		RETURNING sm.id, sm.room_id, sm.channel_id, sm.author_id, sm.content, sm.reply_to_id,
+		          sm.attempt_count, sm.mention_user_ids, sm.sticker_id, sm.attachments_json
+	`).Scan(&row.ID, &row.RoomID, &row.ChannelID, &row.AuthorID, &row.Content, &row.ReplyToID,
+		&row.AttemptCount, &row.MentionUserIDs, &row.StickerID, &attachments)
 	if err == pgx.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	if row.Attachments, err = unmarshalAttachments(attachments); err != nil {
 		return nil, err
 	}
 	return &row, nil
@@ -253,22 +351,108 @@ func (r *Repository) RecoverStuckScheduledMessages(ctx context.Context, olderTha
 
 // InsertRoomMessage inserts a delivered scheduled message into a room, using ON
 // CONFLICT (id) DO NOTHING so a retry after a partial delivery is idempotent.
-func (r *Repository) InsertRoomMessage(ctx context.Context, id int64, roomID, authorID uuid.UUID, content string, createdAt time.Time, replyToID *int64) error {
+func (r *Repository) InsertRoomMessage(ctx context.Context, id int64, roomID, authorID uuid.UUID, content string, createdAt time.Time, replyToID *int64, stickerID *uuid.UUID) error {
 	_, err := r.pool.Exec(ctx,
-		`INSERT INTO messages (id, room_id, author_id, content, created_at, reply_to_id)
-		 VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING`,
-		id, roomID, authorID, content, createdAt, replyToID)
+		`INSERT INTO messages (id, room_id, author_id, content, created_at, reply_to_id, sticker_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+		id, roomID, authorID, content, createdAt, replyToID, stickerID)
 	return err
 }
 
 // InsertDMMessage inserts a delivered scheduled message into a DM channel,
 // idempotent via ON CONFLICT (id) DO NOTHING.
-func (r *Repository) InsertDMMessage(ctx context.Context, id int64, channelID, authorID uuid.UUID, content string, createdAt time.Time, replyToID *int64) error {
+func (r *Repository) InsertDMMessage(ctx context.Context, id int64, channelID, authorID uuid.UUID, content string, createdAt time.Time, replyToID *int64, stickerID *uuid.UUID) error {
 	_, err := r.pool.Exec(ctx,
-		`INSERT INTO dm_messages (id, channel_id, author_id, content, created_at, reply_to_id)
-		 VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING`,
-		id, channelID, authorID, content, createdAt, replyToID)
+		`INSERT INTO dm_messages (id, channel_id, author_id, content, created_at, reply_to_id, sticker_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+		id, channelID, authorID, content, createdAt, replyToID, stickerID)
 	return err
+}
+
+// InsertMessageAttachments writes the attachment rows for a delivered message.
+//
+// scope selects the table, mirroring the polymorphism the rest of the scheduled
+// path already carries: "room" writes message_attachments, anything else writes
+// dm_message_attachments. Re-delivery after a partial failure re-runs this, so it
+// deletes first rather than accumulating duplicates — the attachment tables have
+// no natural key to conflict on.
+func (r *Repository) InsertMessageAttachments(ctx context.Context, messageID int64, scope string, atts []SendAttachment) error {
+	table := "dm_message_attachments"
+	if scope == "room" {
+		table = "message_attachments"
+	}
+	if _, err := r.pool.Exec(ctx, `DELETE FROM `+table+` WHERE message_id = $1`, messageID); err != nil {
+		return fmt.Errorf("clear attachments for message %d: %w", messageID, err)
+	}
+	if len(atts) == 0 {
+		return nil
+	}
+	for _, a := range atts {
+		_, err := r.pool.Exec(ctx,
+			`INSERT INTO `+table+` (message_id, url, filename, content_type, size, width, height)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+			messageID, a.URL, a.Filename, a.ContentType, a.Size, nullableInt(a.Width), nullableInt(a.Height))
+		if err != nil {
+			return fmt.Errorf("insert attachment for message %d: %w", messageID, err)
+		}
+	}
+	return nil
+}
+
+// nullableInt maps a zero dimension to SQL NULL, since 0 pixels means "unknown"
+// rather than "zero-sized" in the attachment tables.
+func nullableInt(v int) *int {
+	if v == 0 {
+		return nil
+	}
+	return &v
+}
+
+// DMParticipants returns the user ids in a DM channel, which is who a delivered
+// DM has to be announced to.
+func (r *Repository) DMParticipants(ctx context.Context, channelID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.pool.Query(ctx, `SELECT user_id FROM dm_participants WHERE channel_id = $1`, channelID)
+	if err != nil {
+		return nil, fmt.Errorf("list dm participants: %w", err)
+	}
+	defer rows.Close()
+
+	var out []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan dm participant: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// CanAuthorPostDM reports whether authorID may still post into a DM channel:
+// they must be a participant and neither party may have blocked the other.
+//
+// This is the DM half of the authorization a scheduled delivery has to redo.
+// Nothing about a DM is static — the recipient can block the sender in the
+// window between scheduling and delivery — so the check has to happen at
+// delivery time, not at schedule time.
+func (r *Repository) CanAuthorPostDM(ctx context.Context, channelID, authorID uuid.UUID) (bool, error) {
+	var ok bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM dm_participants p
+			WHERE p.channel_id = $1 AND p.user_id = $2
+		) AND NOT EXISTS(
+			SELECT 1
+			FROM dm_participants other
+			JOIN blocked_users b
+			  ON (b.blocker_id = other.user_id AND b.blocked_id = $2)
+			  OR (b.blocker_id = $2 AND b.blocked_id = other.user_id)
+			WHERE other.channel_id = $1 AND other.user_id <> $2
+		)`, channelID, authorID).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("check dm post eligibility: %w", err)
+	}
+	return ok, nil
 }
 
 // GetOrSetScheduledMessageID assigns newMsgID as the scheduled row's

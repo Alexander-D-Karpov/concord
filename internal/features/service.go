@@ -9,6 +9,7 @@ import (
 	"time"
 
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
+	dmv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/dm/v1"
 	featuresv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/features/v1"
 	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
@@ -16,6 +17,10 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/events"
 	"github.com/Alexander-D-Karpov/concord/internal/features/gifprovider"
 	"github.com/Alexander-D-Karpov/concord/internal/infra"
+	"github.com/Alexander-D-Karpov/concord/internal/messaging/mentions"
+	"github.com/Alexander-D-Karpov/concord/internal/permissions"
+	"github.com/Alexander-D-Karpov/concord/internal/perms"
+	"github.com/Alexander-D-Karpov/concord/internal/storage"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
@@ -34,9 +39,22 @@ const (
 	scheduledStuckTimeout = 2 * time.Minute
 )
 
+// BlobStore is the subset of *storage.Storage this package uses, for uploading a
+// scheduled message's attachments at schedule time.
+type BlobStore interface {
+	// Store writes data and returns where it landed.
+	Store(ctx context.Context, data []byte, filename, contentType string) (*storage.FileInfo, error)
+}
+
 // Service implements the FeaturesService gRPC API and owns the scheduled-message
 // delivery loop. gifProvider may be a disabled provider (see SearchGif) and hub
 // may be nil, in which case broadcasts are skipped.
+//
+// The collaborators below the constructor's are installed with setters rather
+// than passed in, because several of them (the sender adapter in particular) are
+// built after this service in the composition root. They are all nil-checked at
+// use, and the scheduled-message path fails CLOSED when the permission checker
+// is missing — see authorizeDelivery.
 type Service struct {
 	featuresv1.UnimplementedFeaturesServiceServer
 	repo        *Repository
@@ -44,12 +62,43 @@ type Service struct {
 	snowflake   *infra.SnowflakeGenerator
 	logger      *zap.Logger
 	gifProvider gifprovider.Provider
+
+	perms    perms.Checker
+	sender   ScheduledSender
+	mentions *mentions.Parser
+	blobs    BlobStore
 }
 
 // NewService constructs the features Service from its dependencies.
 func NewService(repo *Repository, hub *events.Hub, sf *infra.SnowflakeGenerator, logger *zap.Logger, gif gifprovider.Provider) *Service {
 	return &Service{repo: repo, hub: hub, snowflake: sf, logger: logger, gifProvider: gif}
 }
+
+// SetPermissionChecker installs the permission checker used to authorize
+// scheduling and, more importantly, delivery.
+//
+// Without it the scheduler refuses to deliver room messages at all. That is
+// deliberate: the failure this replaces was a scheduled message posting into a
+// channel whose author had since lost access, and a delivery loop that silently
+// skipped its own authorization because a constructor line was missing would
+// reintroduce exactly that.
+func (s *Service) SetPermissionChecker(c perms.Checker) { s.perms = c }
+
+// SetScheduledSender installs the adapter that re-enters the live send path.
+//
+// It must be called before RunScheduler starts, otherwise deliveries racing the
+// setter fall back to the degraded path below. See ScheduledSender for why the
+// adapter cannot live in this package.
+func (s *Service) SetScheduledSender(snd ScheduledSender) { s.sender = snd }
+
+// SetMentionParser installs the mention parser used by the fallback delivery
+// path. When a ScheduledSender is installed the parser is unused, because the
+// real send path does its own mention resolution.
+func (s *Service) SetMentionParser(p *mentions.Parser) { s.mentions = p }
+
+// SetBlobStore installs the store that scheduled attachments are written to at
+// schedule time.
+func (s *Service) SetBlobStore(b BlobStore) { s.blobs = b }
 
 // ForwardMessages copies each source message into the destination room or channel,
 // assigning fresh snowflake IDs and preserving forward attribution unless
@@ -178,30 +227,90 @@ func (s *Service) SearchGif(ctx context.Context, req *featuresv1.SearchGifReques
 	return &featuresv1.SearchGifResponse{Results: results, NextOffset: page.NextOffset}, nil
 }
 
+// MaxScheduledAttachments caps the attachments on one scheduled message. It
+// matches chat.MaxAttachmentsPerMessage; the two are separate constants because
+// this package cannot import chat (see ScheduledSend), and a scheduled message
+// that only fails its attachment limit at delivery time would be a surprise
+// hours later.
+const MaxScheduledAttachments = 10
+
 // ScheduleMessage persists a message for future delivery. It rejects times less
 // than 30 seconds in the future and requires authentication; the returned message
 // is 'pending'.
+//
+// The caller's ability to post is checked here as well as at delivery, so
+// scheduling into a channel you cannot post in fails immediately instead of
+// silently failing hours later. The delivery-time check is the one that matters
+// for correctness — access can be revoked in between — and this one is purely
+// for the feedback.
+//
+// Attachment bytes are uploaded to storage now and only their URLs are stored on
+// the row. Keeping the bytes in Postgres until delivery was rejected: a pending
+// message would park up to 50MB per attachment in the table.
 func (s *Service) ScheduleMessage(ctx context.Context, req *featuresv1.ScheduleMessageRequest) (*commonv1.ScheduledMessage, error) {
 	userID := interceptor.GetUserID(ctx)
 	if userID == "" {
 		return nil, errors.ToGRPCError(errors.Unauthorized("not authenticated"))
+	}
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, errors.ToGRPCError(errors.Unauthorized("invalid identity"))
 	}
 
 	scheduledFor := req.ScheduledFor.AsTime()
 	if scheduledFor.Before(time.Now().Add(30 * time.Second)) {
 		return nil, errors.ToGRPCError(errors.BadRequest("must be at least 30 seconds in the future"))
 	}
+	if len(req.Attachments) > MaxScheduledAttachments {
+		return nil, errors.ToGRPCError(errors.BadRequest("too many attachments"))
+	}
 
-	userUUID, _ := uuid.Parse(userID)
 	roomID, channelID := parseOptionalUUIDs(req.RoomId, req.ChannelId)
+	if roomID == nil && channelID == nil {
+		return nil, errors.ToGRPCError(errors.BadRequest("room_id or channel_id is required"))
+	}
+
+	if err := s.authorizeDestination(ctx, roomID, channelID, userUUID); err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
 
 	var replyToID *int64
 	if req.ReplyToId != "" {
-		v, _ := strconv.ParseInt(req.ReplyToId, 10, 64)
+		v, parseErr := strconv.ParseInt(req.ReplyToId, 10, 64)
+		if parseErr != nil {
+			return nil, errors.ToGRPCError(errors.BadRequest("invalid reply_to_id"))
+		}
 		replyToID = &v
 	}
 
-	id, createdAt, err := s.repo.InsertScheduledMessage(ctx, roomID, channelID, userUUID, req.Content, replyToID, scheduledFor)
+	var stickerID *uuid.UUID
+	if req.StickerId != "" {
+		v, parseErr := uuid.Parse(req.StickerId)
+		if parseErr != nil {
+			return nil, errors.ToGRPCError(errors.BadRequest("invalid sticker_id"))
+		}
+		stickerID = &v
+	}
+
+	mentionIDs := make([]uuid.UUID, 0, len(req.MentionUserIds))
+	for _, m := range req.MentionUserIds {
+		id, parseErr := uuid.Parse(m)
+		if parseErr != nil {
+			return nil, errors.ToGRPCError(errors.BadRequest("invalid mention_user_ids entry"))
+		}
+		mentionIDs = append(mentionIDs, id)
+	}
+
+	attachments, err := s.uploadScheduledAttachments(ctx, req.Attachments)
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+
+	id, createdAt, err := s.repo.InsertScheduledMessage(ctx, ScheduledMessageInput{
+		RoomID: roomID, ChannelID: channelID, AuthorID: userUUID,
+		Content: req.Content, ReplyToID: replyToID, ScheduledFor: scheduledFor,
+		MentionUserIDs: mentionIDs, StickerID: stickerID, Attachments: attachments,
+	})
 	if err != nil {
 		return nil, errors.ToGRPCError(errors.Internal("failed to schedule", err))
 	}
@@ -211,6 +320,29 @@ func (s *Service) ScheduleMessage(ctx context.Context, req *featuresv1.ScheduleM
 		AuthorId: userID, Content: req.Content, ReplyToId: req.ReplyToId,
 		ScheduledFor: req.ScheduledFor, Status: "pending", CreatedAt: timestamppb.New(createdAt),
 	}, nil
+}
+
+// uploadScheduledAttachments writes each inline attachment to storage and
+// returns the metadata to persist.
+func (s *Service) uploadScheduledAttachments(ctx context.Context, in []*featuresv1.ScheduledAttachment) ([]SendAttachment, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if s.blobs == nil {
+		return nil, errors.Internal("blob store not configured", nil)
+	}
+	out := make([]SendAttachment, 0, len(in))
+	for _, a := range in {
+		info, err := s.blobs.Store(ctx, a.Data, a.Filename, a.ContentType)
+		if err != nil {
+			return nil, errors.BadRequest("store attachment: " + err.Error())
+		}
+		out = append(out, SendAttachment{
+			URL: info.URL, Filename: info.Filename, ContentType: info.ContentType,
+			Size: info.Size, Width: info.Width, Height: info.Height,
+		})
+	}
+	return out, nil
 }
 
 // GetScheduledMessages lists the caller's pending scheduled messages, optionally
@@ -921,54 +1053,298 @@ func (s *Service) processScheduledMessages(ctx context.Context) {
 	}
 }
 
-// deliverScheduledMessage delivers one claimed message: it allocates (idempotently,
-// via GetOrSetScheduledMessageID) the final message ID, inserts the message into
-// the room or DM, marks the row sent, and broadcasts room messages. Failures are
-// recorded via MarkScheduledFailed with retry semantics (a missing destination is a
-// permanent, non-retryable failure).
+// deliverScheduledMessage delivers one claimed message.
+//
+// The order is: reserve the final snowflake (idempotently, via
+// GetOrSetScheduledMessageID, so a crash between insert and MarkScheduledSent
+// cannot duplicate the post), re-authorize the author against the destination as
+// it is NOW, then either hand the message to the live send path or, if no sender
+// is wired, insert it here.
+//
+// The re-authorization is the whole point of this function's shape. It used to
+// insert straight into `messages` with no check at all, which meant a message
+// scheduled while the author could post landed in the channel even if they had
+// since been denied SEND_MESSAGES, been removed from the guild, or been blocked
+// by the other party in a DM.
+//
+// Failures are recorded via MarkScheduledFailed. A permission, argument or
+// not-found failure is permanent — retrying cannot make a revoked permission
+// come back, and three retries of a doomed message is three log lines of noise.
+// Everything else is retried up to scheduledMaxAttempts.
 func (s *Service) deliverScheduledMessage(ctx context.Context, row *ScheduledMessageRow) {
 	provisionalID := s.snowflake.Generate()
 	msgID, err := s.repo.GetOrSetScheduledMessageID(ctx, row.ID, provisionalID)
 	if err != nil {
-		_ = s.repo.MarkScheduledFailed(ctx, row.ID, "id allocation failed: "+err.Error(), true, scheduledMaxAttempts)
-		return
-	}
-	createdAt := s.snowflake.ExtractTimestamp(msgID)
-
-	var sendErr error
-	if row.RoomID != nil {
-		sendErr = s.repo.InsertRoomMessage(ctx, msgID, *row.RoomID, row.AuthorID, row.Content, createdAt, row.ReplyToID)
-	} else if row.ChannelID != nil {
-		sendErr = s.repo.InsertDMMessage(ctx, msgID, *row.ChannelID, row.AuthorID, row.Content, createdAt, row.ReplyToID)
-	} else {
-		_ = s.repo.MarkScheduledFailed(ctx, row.ID, "no destination", false, scheduledMaxAttempts)
+		s.failDelivery(ctx, row, "id allocation failed: "+err.Error(), true)
 		return
 	}
 
-	if sendErr != nil {
-		if err := s.repo.MarkScheduledFailed(ctx, row.ID, sendErr.Error(), true, scheduledMaxAttempts); err != nil {
-			s.logger.Error("mark scheduled failed errored", zap.Int64("id", row.ID), zap.Error(err))
+	if err := s.authorizeDelivery(ctx, row); err != nil {
+		s.logger.Info("scheduled message refused at delivery",
+			zap.Int64("id", row.ID), zap.String("author", row.AuthorID.String()), zap.Error(err))
+		s.failDelivery(ctx, row, err.Error(), !isPermanent(err))
+		return
+	}
+
+	if s.sender != nil {
+		s.deliverViaSender(ctx, row, msgID)
+		return
+	}
+	s.deliverDirect(ctx, row, msgID)
+}
+
+// authorizeDestination reports whether authorID may post into a room or DM
+// channel right now. It is shared by ScheduleMessage and by delivery so the two
+// can never disagree about what "may post here" means.
+//
+// It fails closed on a missing permission checker: an unwired checker is a
+// composition-root bug, and answering "allowed" would turn it into an
+// authorization bypass that looks perfectly healthy from the outside.
+func (s *Service) authorizeDestination(ctx context.Context, roomID, channelID *uuid.UUID, authorID uuid.UUID) error {
+	switch {
+	case roomID != nil:
+		if s.perms == nil {
+			return errors.Internal("permission checker not configured", nil)
 		}
+		// One resolution covers both questions: the resolver already clears
+		// SEND_MESSAGES when VIEW_CHANNEL is missing, so this also answers
+		// "cannot post in a channel you can no longer see", and a non-member
+		// resolves to no bits at all.
+		bits, err := s.perms.Channel(ctx, *roomID, authorID)
+		if err != nil {
+			return err
+		}
+		if !bits.Has(permissions.SendMessages) {
+			return errors.Forbidden("missing permission: SEND_MESSAGES")
+		}
+		return nil
+
+	case channelID != nil:
+		ok, err := s.repo.CanAuthorPostDM(ctx, *channelID, authorID)
+		if err != nil {
+			return errors.Internal("dm authorization failed", err)
+		}
+		if !ok {
+			return errors.Forbidden("no longer able to post in this conversation")
+		}
+		return nil
+
+	default:
+		return errors.BadRequest("no destination")
+	}
+}
+
+// authorizeDelivery re-runs the destination check for a claimed row.
+func (s *Service) authorizeDelivery(ctx context.Context, row *ScheduledMessageRow) error {
+	return s.authorizeDestination(ctx, row.RoomID, row.ChannelID, row.AuthorID)
+}
+
+// deliverViaSender hands the message to the live send path.
+func (s *Service) deliverViaSender(ctx context.Context, row *ScheduledMessageRow, msgID int64) {
+	send := ScheduledSend{
+		MessageID: msgID, ActorID: row.AuthorID, Content: row.Content,
+		ReplyToID: row.ReplyToID, MentionIDs: row.MentionUserIDs,
+		Attachments: row.Attachments, StickerID: row.StickerID,
+	}
+
+	var err error
+	if row.RoomID != nil {
+		send.RoomID = *row.RoomID
+		err = s.sender.SendScheduledRoomMessage(ctx, send)
+	} else {
+		send.ChannelID = *row.ChannelID
+		err = s.sender.SendScheduledDirectMessage(ctx, send)
+	}
+	if err != nil {
+		s.failDelivery(ctx, row, err.Error(), !isPermanent(err))
+		return
+	}
+	s.markSent(ctx, row)
+}
+
+// deliverDirect is the degraded delivery path used when no ScheduledSender is
+// wired: it writes the message, its attachments and its mentions itself, then
+// broadcasts.
+//
+// It exists so a composition root that has not yet wired the sender still
+// delivers rather than silently stalling, and it is reached only after
+// authorizeDelivery has passed — so the security property holds either way. It
+// is NOT full parity: the guild word filter and the push-notification decision
+// live in the chat service and are skipped here. Prefer wiring the sender.
+func (s *Service) deliverDirect(ctx context.Context, row *ScheduledMessageRow, msgID int64) {
+	createdAt := s.snowflake.ExtractTimestamp(msgID)
+	scope := "dm"
+	if row.RoomID != nil {
+		scope = "room"
+	}
+
+	var err error
+	if row.RoomID != nil {
+		err = s.repo.InsertRoomMessage(ctx, msgID, *row.RoomID, row.AuthorID, row.Content, createdAt, row.ReplyToID, row.StickerID)
+	} else {
+		err = s.repo.InsertDMMessage(ctx, msgID, *row.ChannelID, row.AuthorID, row.Content, createdAt, row.ReplyToID, row.StickerID)
+	}
+	if err != nil {
+		s.failDelivery(ctx, row, err.Error(), true)
 		return
 	}
 
-	if err := s.repo.MarkScheduledSent(ctx, row.ID); err != nil {
-		s.logger.Error("mark scheduled sent errored", zap.Int64("id", row.ID), zap.Error(err))
+	if err := s.repo.InsertMessageAttachments(ctx, msgID, scope, row.Attachments); err != nil {
+		s.failDelivery(ctx, row, err.Error(), true)
 		return
 	}
 
-	if row.RoomID != nil && s.hub != nil {
+	mentioned := s.storeScheduledMentions(ctx, row, msgID)
+
+	s.markSent(ctx, row)
+	s.broadcastScheduled(ctx, row, msgID, createdAt, mentioned)
+}
+
+// storeScheduledMentions resolves and persists the delivered message's mentions,
+// returning the users mentioned.
+//
+// Room messages resolve @handles, roles and @everyone/@here against the author's
+// permissions in the destination channel, exactly as a live send does; DMs pass
+// uuid.Nil as the scope, which is how the parser is told to drop role and broad
+// mentions. A parse failure is logged and the message still delivers: losing a
+// scheduled message because one handle would not resolve is worse than losing
+// its pings.
+func (s *Service) storeScheduledMentions(ctx context.Context, row *ScheduledMessageRow, msgID int64) []uuid.UUID {
+	if s.mentions == nil {
+		return row.MentionUserIDs
+	}
+
+	scope := mentions.Scope{}
+	if row.RoomID != nil {
+		scope.ChannelID = *row.RoomID
+		if s.perms != nil {
+			if bits, err := s.perms.Channel(ctx, *row.RoomID, row.AuthorID); err == nil {
+				scope.AuthorPerms = bits
+			}
+		}
+	}
+
+	res, err := s.mentions.ParseMentions(ctx, scope, row.Content, row.MentionUserIDs)
+	if err != nil {
+		s.logger.Warn("scheduled mention parse failed", zap.Int64("id", row.ID), zap.Error(err))
+		return row.MentionUserIDs
+	}
+	if !res.Empty() {
+		if err := s.mentions.Store(ctx, msgID, res); err != nil {
+			s.logger.Warn("scheduled mention store failed", zap.Int64("id", row.ID), zap.Error(err))
+		}
+	}
+	return res.Users
+}
+
+// broadcastScheduled announces a directly-delivered message.
+//
+// The DM branch is not symmetry for its own sake: before this, a scheduled DM
+// was inserted into dm_messages and then never announced to anybody, because the
+// broadcast was guarded on RoomID != nil. The recipient saw the message only on
+// their next full channel fetch.
+func (s *Service) broadcastScheduled(ctx context.Context, row *ScheduledMessageRow, msgID int64, createdAt time.Time, mentioned []uuid.UUID) {
+	if s.hub == nil {
+		return
+	}
+	idStr := strconv.FormatInt(msgID, 10)
+
+	if row.RoomID != nil {
+		msg := &commonv1.Message{
+			Id: idStr, RoomId: row.RoomID.String(),
+			AuthorId: row.AuthorID.String(), Content: row.Content,
+			CreatedAt:   timestamppb.New(createdAt),
+			Mentions:    uuidsToStrings(mentioned),
+			Attachments: attachmentsToProto(row.Attachments),
+		}
+		if row.ReplyToID != nil {
+			msg.ReplyToId = strconv.FormatInt(*row.ReplyToID, 10)
+		}
 		s.hub.BroadcastToRoom(row.RoomID.String(), &streamv1.ServerEvent{
 			EventId: uuid.New().String(), CreatedAt: timestamppb.Now(),
-			Payload: &streamv1.ServerEvent_MessageCreated{MessageCreated: &streamv1.MessageCreated{
-				Message: &commonv1.Message{
-					Id: strconv.FormatInt(msgID, 10), RoomId: row.RoomID.String(),
-					AuthorId: row.AuthorID.String(), Content: row.Content,
-					CreatedAt: timestamppb.New(createdAt),
-				},
-			}},
+			Payload: &streamv1.ServerEvent_MessageCreated{
+				MessageCreated: &streamv1.MessageCreated{Message: msg},
+			},
 		})
+		return
 	}
+
+	participants, err := s.repo.DMParticipants(ctx, *row.ChannelID)
+	if err != nil {
+		s.logger.Warn("scheduled dm participants lookup failed", zap.Int64("id", row.ID), zap.Error(err))
+		return
+	}
+	dmMsg := &dmv1.DMMessage{
+		Id: idStr, ChannelId: row.ChannelID.String(),
+		AuthorId: row.AuthorID.String(), Content: row.Content,
+		CreatedAt: timestamppb.New(createdAt),
+		Mentions:  uuidsToStrings(mentioned),
+	}
+	if row.ReplyToID != nil {
+		dmMsg.ReplyToId = strconv.FormatInt(*row.ReplyToID, 10)
+	}
+	event := &streamv1.ServerEvent{
+		EventId: uuid.New().String(), CreatedAt: timestamppb.Now(),
+		Payload: &streamv1.ServerEvent_DmMessageCreated{
+			DmMessageCreated: &streamv1.DMMessageCreated{
+				ChannelId: row.ChannelID.String(), Message: dmMsg,
+			},
+		},
+	}
+	for _, p := range participants {
+		s.hub.BroadcastToUser(p.String(), event)
+	}
+}
+
+// markSent completes a delivery, logging (not returning) a failure to record it:
+// the message is already posted, and the recovery sweep will reclaim the row.
+func (s *Service) markSent(ctx context.Context, row *ScheduledMessageRow) {
+	if err := s.repo.MarkScheduledSent(ctx, row.ID); err != nil {
+		s.logger.Error("mark scheduled sent errored", zap.Int64("id", row.ID), zap.Error(err))
+	}
+}
+
+// failDelivery records a delivery failure with the given retry semantics.
+func (s *Service) failDelivery(ctx context.Context, row *ScheduledMessageRow, reason string, retry bool) {
+	if err := s.repo.MarkScheduledFailed(ctx, row.ID, reason, retry, scheduledMaxAttempts); err != nil {
+		s.logger.Error("mark scheduled failed errored", zap.Int64("id", row.ID), zap.Error(err))
+	}
+}
+
+// isPermanent reports whether a delivery error can never succeed on a retry.
+//
+// Permission, argument and not-found failures are terminal: a revoked
+// SEND_MESSAGES does not come back within three retries at five-second
+// intervals, and a deleted channel never does.
+func isPermanent(err error) bool {
+	return errors.IsForbidden(err) || errors.IsBadRequest(err) || errors.IsNotFound(err)
+}
+
+// uuidsToStrings renders an id list for the wire.
+func uuidsToStrings(ids []uuid.UUID) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = id.String()
+	}
+	return out
+}
+
+// attachmentsToProto renders stored attachment metadata on the wire.
+func attachmentsToProto(atts []SendAttachment) []*commonv1.MessageAttachment {
+	if len(atts) == 0 {
+		return nil
+	}
+	out := make([]*commonv1.MessageAttachment, len(atts))
+	for i, a := range atts {
+		out[i] = &commonv1.MessageAttachment{
+			Url: a.URL, Filename: a.Filename, ContentType: a.ContentType,
+			Size: a.Size, Width: int32(a.Width), Height: int32(a.Height),
+		}
+	}
+	return out
 }
 
 // loadProtoPoll loads a poll and converts it to its proto form, including the

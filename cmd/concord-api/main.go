@@ -383,6 +383,17 @@ func run() error {
 	unfurlService := unfurl.NewService(cacheClient)
 	unfurlHandler := unfurl.NewHandler(unfurlService)
 
+	// Link previews are fetched off the request path: SendMessage enqueues, a
+	// bounded pool fetches, and a stream event carries the result when it lands.
+	// Without this wiring chat behaves exactly as it did before previews existed --
+	// the feature degrades to absent rather than broken, which is precisely why it
+	// has to be verified rather than assumed.
+	previewRepo := unfurl.NewRepository(database.Pool)
+	unfurler := unfurl.NewUnfurler(unfurlService, previewRepo, eventsHub, cacheClient, logger,
+		linkPreviewWorkers, linkPreviewQueueSize)
+	unfurler.Start(ctx)
+	chatService.SetLinkPreviews(unfurler, previewRepo)
+
 	var oauthManager *oauth.Manager
 	if len(cfg.Auth.OAuth) > 0 {
 		oauthManager = oauth.NewManager(cfg.Auth.OAuth, nil, logger)

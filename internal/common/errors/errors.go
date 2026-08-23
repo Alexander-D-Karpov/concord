@@ -200,6 +200,44 @@ func IsConflict(err error) bool {
 	return errors.Is(err, ErrConflict)
 }
 
+// IsForbidden reports whether err represents a permission denial, checking an
+// AppError's Code/wrapped sentinel, a gRPC status code, and errors.Is against
+// ErrForbidden. Returns false for nil.
+//
+// It exists for callers that must classify an error as permanent rather than
+// merely report it — the scheduled-message delivery loop retries a transient
+// failure but must not retry a revoked permission.
+func IsForbidden(err error) bool {
+	if err == nil {
+		return false
+	}
+	var appErr *AppError
+	if errors.As(err, &appErr) {
+		return appErr.Code == codes.PermissionDenied || errors.Is(appErr.Err, ErrForbidden)
+	}
+	if st, ok := status.FromError(err); ok {
+		return st.Code() == codes.PermissionDenied
+	}
+	return errors.Is(err, ErrForbidden)
+}
+
+// IsBadRequest reports whether err represents invalid input, checking an
+// AppError's Code/wrapped sentinel, a gRPC status code, and errors.Is against
+// ErrBadRequest. Returns false for nil.
+func IsBadRequest(err error) bool {
+	if err == nil {
+		return false
+	}
+	var appErr *AppError
+	if errors.As(err, &appErr) {
+		return appErr.Code == codes.InvalidArgument || errors.Is(appErr.Err, ErrBadRequest)
+	}
+	if st, ok := status.FromError(err); ok {
+		return st.Code() == codes.InvalidArgument
+	}
+	return errors.Is(err, ErrBadRequest)
+}
+
 // IsTooManyRequests reports whether err represents a rate-limited/locked-out
 // condition, checking an AppError's Code/wrapped sentinel, a gRPC status code, and
 // errors.Is against ErrTooManyRequests. Returns false for nil.

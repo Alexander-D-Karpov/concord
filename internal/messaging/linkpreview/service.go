@@ -31,6 +31,27 @@ type Service struct {
 	client *http.Client
 }
 
+// dialPolicy is the pair of decisions the SSRF-hardened dialer makes: whether a
+// destination port is allowed, and whether a resolved IP is off limits.
+//
+// It exists as a seam because the feature is otherwise end-to-end untestable: an
+// httptest.Server necessarily listens on 127.0.0.1 on an ephemeral port, and the
+// real policy refuses both. Substituting the policy is limited to tests inside
+// this package -- it is unexported, and there is deliberately no environment
+// variable for it, because a runtime switch that disables SSRF protection is a
+// production footgun.
+type dialPolicy struct {
+	portAllowed func(port string) bool
+	ipBlocked   func(net.IP) bool
+}
+
+// productionPolicy is the only policy any non-test caller ever gets: the port
+// allow-list plus isBlockedIP.
+var productionPolicy = dialPolicy{
+	portAllowed: func(port string) bool { return allowedPorts[port] },
+	ipBlocked:   isBlockedIP,
+}
+
 const (
 	// unfurlCacheTTL is how long a preview is cached, keyed by raw URL.
 	unfurlCacheTTL = 1 * time.Hour
@@ -53,6 +74,16 @@ var allowedPorts = map[string]bool{"": true, "80": true, "443": true, "8080": tr
 // unfurlMaxRedirect while disallowing non-http(s) redirect schemes. cacheClient
 // may be nil to disable caching.
 func NewService(cacheClient *cache.Cache) *Service {
+	return newService(cacheClient, productionPolicy)
+}
+
+// newService is NewService with the dial policy injected. Every production caller
+// goes through NewService, which pins the policy to productionPolicy; only
+// in-package tests pass anything else. Keeping one constructor body means a test
+// exercises the same dialer, redirect cap and scheme check that production uses --
+// the alternative, a second client built for tests, is how an SSRF gets
+// reintroduced.
+func newService(cacheClient *cache.Cache, policy dialPolicy) *Service {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 
 	transport := &http.Transport{
@@ -61,7 +92,7 @@ func NewService(cacheClient *cache.Cache) *Service {
 			if err != nil {
 				return nil, err
 			}
-			if !allowedPorts[port] {
+			if !policy.portAllowed(port) {
 				return nil, fmt.Errorf("port %s not allowed", port)
 			}
 			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
@@ -69,7 +100,7 @@ func NewService(cacheClient *cache.Cache) *Service {
 				return nil, err
 			}
 			for _, ip := range ips {
-				if isBlockedIP(ip.IP) {
+				if policy.ipBlocked(ip.IP) {
 					return nil, fmt.Errorf("resolved address is not allowed")
 				}
 			}
