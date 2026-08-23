@@ -5,10 +5,19 @@ import (
 	"time"
 
 	"github.com/Alexander-D-Karpov/concord/internal/features"
+	"github.com/Alexander-D-Karpov/concord/internal/push/notify"
 	"github.com/google/uuid"
 )
 
 // MuteChecker reports whether a user has muted a room or channel for notifications.
+//
+// Deprecated: it can only answer the "nothing" level and a live mute window,
+// because a single recipient's rows say nothing about what the message did to
+// them. The full precedence chain (channel -> guild -> user default -> guild
+// default) plus the "mentions" level, suppress_everyone and blocking are
+// evaluated by internal/push/notify.Decide over the candidate set built by
+// NotifyRepository. This type stays only so a composition root can be migrated
+// to NewFanoutNotifier without a flag day.
 type MuteChecker interface {
 	IsMuted(ctx context.Context, userID uuid.UUID, roomID, channelID *uuid.UUID) (bool, error)
 }
@@ -17,6 +26,8 @@ type MuteChecker interface {
 type featuresMuteChecker struct{ repo *features.Repository }
 
 // NewMuteChecker builds a MuteChecker backed by the features repository.
+//
+// Deprecated: see MuteChecker. It issues one query per recipient per message.
 func NewMuteChecker(repo *features.Repository) MuteChecker { return &featuresMuteChecker{repo: repo} }
 
 func (m *featuresMuteChecker) IsMuted(ctx context.Context, userID uuid.UUID, roomID, channelID *uuid.UUID) (bool, error) {
@@ -41,21 +52,15 @@ func (m *featuresMuteChecker) IsMuted(ctx context.Context, userID uuid.UUID, roo
 	return false, nil
 }
 
-// isMutedLevel reports whether an override level means "do not notify". The
-// notification_overrides.override_level column is constrained by a DB CHECK to
-// exactly ('all','mentions','nothing','default') — see
-// internal/infra/migrations/013_feature_parity.sql. Of those, "nothing" is the
-// only value that unambiguously means silence, so it is the only one treated as
-// muted by this generic chat/DM push hook; "all" and "default" both want normal
-// notifications. Note: "mentions" is NOT treated as muted here, which means a
-// user on "mentions" currently still receives a push for every message via this
-// hook (there is no mention-filtered push path yet — mention delivery today is a
-// WebSocket stream event, not a push). Narrowing "mentions" to mention-only push
-// delivery is future work, not in scope for this generic new-message hook.
+// isMutedLevel reports whether an override level means "do not notify".
+//
+// Only "nothing" qualifies. "mentions" cannot be answered here at all: deciding
+// it requires knowing whether *this* message mentions *this* recipient, which is
+// a property of the (message, recipient) pair and is not visible from an
+// override row. That is why the real predicate lives in
+// internal/push/notify.Decide, which takes a notify.Signal describing exactly
+// that, and why this function is only reachable from the deprecated
+// per-recipient fallback path.
 func isMutedLevel(level string) bool {
-	switch level {
-	case "nothing":
-		return true
-	}
-	return false
+	return level == string(notify.LevelNothing)
 }

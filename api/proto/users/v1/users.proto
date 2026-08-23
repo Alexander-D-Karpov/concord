@@ -5,6 +5,7 @@ package concord.users.v1;
 option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/users/v1;usersv1";
 
 import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
 import "common/v1/types.proto";
 
 message GetSelfRequest {}
@@ -72,6 +73,18 @@ message GetAvatarHistoryResponse {
   repeated concord.common.v1.AvatarEntry avatars = 1;
 }
 
+message DeleteAccountRequest {
+  // Re-authentication. Required for password accounts; ignored (and expected
+  // empty) for OAuth-only accounts, which have no password to re-verify.
+  string password = 1;
+}
+
+message DeleteAccountResponse {
+  // When the account stops being recoverable. Until then, logging in cancels the
+  // deletion; there is no separate cancel RPC.
+  google.protobuf.Timestamp purge_after = 1;
+}
+
 service UsersService {
   rpc GetSelf(GetSelfRequest) returns (concord.common.v1.User) {
     option (google.api.http) = {
@@ -125,6 +138,18 @@ service UsersService {
   rpc GetAvatarHistory(GetAvatarHistoryRequest) returns (GetAvatarHistoryResponse) {
     option (google.api.http) = {
       get: "/v1/users/{user_id}/avatars"
+    };
+  }
+  // DeleteAccount schedules the caller's own account for deletion. It is
+  // authenticated (it must NOT be added to the interceptor's publicMethods) and
+  // reversible: the account vanishes immediately from every read path, but is only
+  // purged after a grace period, and logging in during that window cancels it.
+  //
+  // The delete: verb on /v1/users/me does not collide with GetSelf's get: or
+  // UpdateProfile's patch: on the same path; the gateway routes on method+path.
+  rpc DeleteAccount(DeleteAccountRequest) returns (DeleteAccountResponse) {
+    option (google.api.http) = {
+      delete: "/v1/users/me"
     };
   }
 }

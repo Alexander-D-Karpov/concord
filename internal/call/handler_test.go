@@ -17,9 +17,10 @@ import (
 // needs a channel question (membership) and a guild question (bans), and keeping
 // one fake makes the interaction between them visible in one place.
 type fakeMemberChecker struct {
-	member bool
-	banned bool
-	calls  int
+	member   bool
+	banned   bool
+	timedOut bool
+	calls    int
 }
 
 func (f *fakeMemberChecker) IsMember(ctx context.Context, channelID, userID uuid.UUID) (bool, error) {
@@ -35,6 +36,10 @@ func (f *fakeMemberChecker) GuildIDFor(ctx context.Context, channelID uuid.UUID)
 
 func (f *fakeMemberChecker) IsBanned(ctx context.Context, guildID, userID uuid.UUID) (bool, error) {
 	return f.banned, nil
+}
+
+func (f *fakeMemberChecker) IsTimedOut(ctx context.Context, guildID, userID uuid.UUID) (bool, error) {
+	return f.timedOut, nil
 }
 
 func authedCtx(userID string) context.Context {

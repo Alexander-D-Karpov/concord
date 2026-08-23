@@ -238,6 +238,20 @@ func (h *Hub) autoSubscribeUserRooms(ctx context.Context, client *Client, userID
 // client whose SendChan is full has the event dropped (logged) rather than
 // blocking the broadcast. Rooms with no subscribers are skipped cheaply.
 func (h *Hub) BroadcastToRoom(roomID string, event *streamv1.ServerEvent) {
+	h.BroadcastToRoomExcept(roomID, nil, event)
+}
+
+// BroadcastToRoomExcept is BroadcastToRoom with a set of user ids that must not
+// receive the event. A nil or empty exclude behaves exactly like BroadcastToRoom.
+//
+// It exists because room membership and the block relation are orthogonal: two
+// users who have blocked each other can still share a room, and a presence or
+// profile event fanned out to that room would leak one to the other. The exclusion
+// is applied to the subscriber id slice that BroadcastToRoom already materialises
+// under the lock, so this costs a map lookup per subscriber and no extra query.
+// The caller is expected to compute the set once (see blocks.Relation.ExcludedIDs)
+// rather than asking per recipient.
+func (h *Hub) BroadcastToRoomExcept(roomID string, exclude map[string]struct{}, event *streamv1.ServerEvent) {
 	h.mu.RLock()
 	users, exists := h.rooms[roomID]
 	if !exists {
@@ -252,6 +266,9 @@ func (h *Hub) BroadcastToRoom(roomID string, event *streamv1.ServerEvent) {
 
 	userIDs := make([]string, 0, len(users))
 	for userID := range users {
+		if _, skip := exclude[userID]; skip {
+			continue
+		}
 		userIDs = append(userIDs, userID)
 	}
 	h.mu.RUnlock()

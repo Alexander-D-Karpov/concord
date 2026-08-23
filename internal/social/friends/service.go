@@ -9,6 +9,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
 	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
 	"github.com/Alexander-D-Karpov/concord/internal/events"
+	"github.com/Alexander-D-Karpov/concord/internal/social/blocks"
 	"github.com/Alexander-D-Karpov/concord/internal/users"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -30,7 +31,16 @@ type Service struct {
 	usersRepo  *users.Repository
 	presence   *users.PresenceManager
 	keyRotator SharedRoomKeyRotator
+	blocks     *blocks.Service
 }
+
+// SetBlocks installs the blocks service whose cache this service must invalidate.
+//
+// friends owns the blocked_users table and is the only writer; blocks is the
+// read/enforcement side used by dm, users and chat. Without this call, a block or
+// unblock takes up to blocks' cache TTL to take effect, which for a block means
+// minutes of continued messaging after the user asked for it to stop.
+func (s *Service) SetBlocks(b *blocks.Service) { s.blocks = b }
 
 // SetKeyRotator installs the key rotator used to revoke a blocked user's voice
 // access; it is optional and wired after construction to avoid an import cycle.
@@ -516,6 +526,11 @@ func (s *Service) BlockUser(ctx context.Context, blockedUserID string) error {
 		return err
 	}
 
+	// Immediately, and before any of the fan-out below: the events broadcast here
+	// tell the blocked user something happened, so a stale enforcement cache would
+	// let them act on that notice for the rest of the TTL.
+	s.blocks.Invalidate(ctx, userUUID, blockedUUID)
+
 	// Rotate voice keys in any shared active call so the blocked user loses access.
 	if s.keyRotator != nil {
 		_ = s.keyRotator.RotateSharedRooms(ctx, userID, blockedUserID)
@@ -583,6 +598,8 @@ func (s *Service) UnblockUser(ctx context.Context, blockedUserID string) error {
 	if err := s.repo.UnblockUser(ctx, userUUID, blockedUUID); err != nil {
 		return err
 	}
+
+	s.blocks.Invalidate(ctx, userUUID, blockedUUID)
 
 	if s.hub != nil {
 		s.hub.BroadcastToUser(blockedUserID, &streamv1.ServerEvent{

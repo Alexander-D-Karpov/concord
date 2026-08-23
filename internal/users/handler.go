@@ -31,6 +31,21 @@ func (h *Handler) GetSelf(ctx context.Context, req *usersv1.GetSelfRequest) (*co
 	return toProtoUser(user), nil
 }
 
+// DeleteAccount schedules the caller's own account for deletion and returns the
+// instant after which it can no longer be recovered.
+//
+// There is no target-user parameter and there never should be: this is the
+// self-serve path. Administrative removal of somebody else's account is a different
+// action with a different permission, and giving this RPC a user_id would make the
+// two indistinguishable at the wire.
+func (h *Handler) DeleteAccount(ctx context.Context, req *usersv1.DeleteAccountRequest) (*usersv1.DeleteAccountResponse, error) {
+	purgeAfter, err := h.service.DeleteAccount(ctx, req.GetPassword())
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return &usersv1.DeleteAccountResponse{PurgeAfter: timestamppb.New(purgeAfter)}, nil
+}
+
 // GetUser returns a public view of the user by ID; it errors if user_id is empty.
 func (h *Handler) GetUser(ctx context.Context, req *usersv1.GetUserRequest) (*commonv1.User, error) {
 	if req.UserId == "" {

@@ -380,13 +380,19 @@ func (h *Handler) TimeoutMember(ctx context.Context, req *guildsv1.TimeoutMember
 	return toProtoMember(member), nil
 }
 
-// VoiceMuteMember handles the VoiceMuteMember RPC.
+// VoiceMuteMember handles the VoiceMuteMember RPC. duration_seconds of 0 mutes
+// permanently, matching BanMember.
 func (h *Handler) VoiceMuteMember(ctx context.Context, req *guildsv1.VoiceMuteMemberRequest) (*guildsv1.EmptyResponse, error) {
 	if req.GetGuildId() == "" || req.GetUserId() == "" {
 		return nil, errors.ToGRPCError(errors.BadRequest("guild_id and user_id are required"))
 	}
 
-	if err := h.service.VoiceMuteMember(ctx, req.GetGuildId(), req.GetUserId()); err != nil {
+	duration, err := durationFromSeconds(req.GetDurationSeconds())
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+
+	if err := h.service.VoiceMuteMember(ctx, req.GetGuildId(), req.GetUserId(), req.GetReason(), duration); err != nil {
 		return nil, errors.ToGRPCError(err)
 	}
 

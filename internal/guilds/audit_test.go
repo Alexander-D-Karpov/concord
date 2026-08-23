@@ -69,7 +69,7 @@ func TestModerationWritesAuditRecords(t *testing.T) {
 	if _, err := svc.TimeoutMember(ctx, guild.String(), target.String(), time.Minute, "cool off"); err != nil {
 		t.Fatalf("TimeoutMember: %v", err)
 	}
-	if err := svc.VoiceMuteMember(ctx, guild.String(), target.String()); err != nil {
+	if err := svc.VoiceMuteMember(ctx, guild.String(), target.String(), "shouting", time.Hour); err != nil {
 		t.Fatalf("VoiceMuteMember: %v", err)
 	}
 	if err := svc.VoiceUnmuteMember(ctx, guild.String(), target.String()); err != nil {

@@ -738,6 +738,29 @@ func (r *Repository) SetMemberTimeout(ctx context.Context, guildID, userID uuid.
 	return r.updateMemberColumn(ctx, `timeout_until`, guildID, userID, until)
 }
 
+// IsTimedOut reports whether userID currently has an unexpired timeout in guildID.
+//
+// A non-member is not timed out (the row is simply absent), which is the right
+// answer here: this is one gate among several, and "not in the guild" is somebody
+// else's rejection to issue.
+//
+// The comparison is done in SQL against NOW() rather than in Go against
+// Member.TimeoutUntil so that a lapsed timeout needs no sweeper: the column keeps
+// its value as a record of what was applied and simply stops matching. It is
+// deliberately uncached -- a moderator issuing a timeout expects it to bite on the
+// next message, not after a TTL, and it is one indexed primary-key lookup.
+func (r *Repository) IsTimedOut(ctx context.Context, guildID, userID uuid.UUID) (bool, error) {
+	var timedOut bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM guild_members
+			WHERE guild_id = $1 AND user_id = $2
+			  AND timeout_until IS NOT NULL AND timeout_until > NOW()
+		)
+	`, guildID, userID).Scan(&timedOut)
+	return timedOut, err
+}
+
 // updateMemberColumn writes one nullable guild_members column. column is a
 // compile-time constant supplied by the three setters above — never client input —
 // so interpolating it carries no injection risk.

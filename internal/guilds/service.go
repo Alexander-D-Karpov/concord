@@ -994,18 +994,33 @@ func (s *Service) TimeoutMember(ctx context.Context, guildID, userID string, dur
 }
 
 // VoiceMuteMember mutes a member across the guild's voice channels. Requires
-// MUTE_MEMBERS, and the caller must outrank the target.
-func (s *Service) VoiceMuteMember(ctx context.Context, guildID, userID string) error {
+// MUTE_MEMBERS, and the caller must outrank the target. A duration of 0 mutes
+// permanently, matching BanMember.
+//
+// This silences voice only; it does not affect chat. See the doc comment on Mute
+// for why, and chat.Service.requireNotTimedOut for the chat equivalent.
+func (s *Service) VoiceMuteMember(ctx context.Context, guildID, userID, reason string, duration time.Duration) error {
 	cc, target, err := s.requireTarget(ctx, guildID, userID, permissions.MuteMembers, "voice mute")
 	if err != nil {
 		return err
 	}
 
-	if err := s.repo.AddMute(ctx, cc.guild.ID, target.UserID, cc.member.UserID); err != nil {
+	var expiresAt *time.Time
+	if duration > 0 {
+		t := time.Now().Add(duration)
+		expiresAt = &t
+	}
+	var reasonPtr *string
+	if reason != "" {
+		reasonPtr = &reason
+	}
+
+	if err := s.repo.AddMute(ctx, cc.guild.ID, target.UserID, cc.member.UserID, expiresAt, reasonPtr); err != nil {
 		return errors.Internal("failed to mute member", err)
 	}
 
-	s.auditMemberAction(ctx, cc.guild.ID, cc.member.UserID, target.UserID, AuditMemberVoiceMute, nil)
+	s.auditMemberAction(ctx, cc.guild.ID, cc.member.UserID, target.UserID, AuditMemberVoiceMute,
+		auditDurationMeta(reason, duration))
 	return nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Alexander-D-Karpov/concord/internal/audit"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/jwt"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/oauth"
 	"github.com/Alexander-D-Karpov/concord/internal/common/config"
@@ -56,12 +57,21 @@ type Service struct {
 	lockout    *LockoutManager
 	accessTTL  time.Duration
 	refreshTTL time.Duration
+	audit      users.AuditLogger
 
 	// Avatar ingestion for OAuth signups (optional; enabled via SetAvatarIngestion).
 	avatarStorePath string
 	avatarStoreURL  string
 	httpClient      *http.Client
 }
+
+// SetAuditLogger installs the audit sink used to record a login cancelling a
+// pending account deletion.
+//
+// That event has no other witness: the account simply becomes live again, and
+// nothing else in the system records that it was ever going away. Optional, so
+// tests need supply nothing; the composition root should call it.
+func (s *Service) SetAuditLogger(l users.AuditLogger) { s.audit = l }
 
 // SetAvatarIngestion enables downloading an OAuth provider's profile picture on
 // first login and storing it in local avatar storage (same pipeline as uploaded
@@ -121,7 +131,12 @@ func (s *Service) Register(ctx context.Context, handle, password, displayName st
 		return nil, apperr.BadRequest("password must be at least 6 characters")
 	}
 
-	if _, err := s.usersRepo.GetByHandle(ctx, handle); err == nil {
+	// Including-deleted, so a handle stays reserved for the whole grace period of
+	// the account that holds it. GetByHandle hides soft-deleted rows, so with it
+	// this check would pass, Create would then trip the users.handle UNIQUE
+	// constraint, and the caller would get an opaque Internal instead of Conflict --
+	// and a user who cancelled their deletion would find their handle gone.
+	if _, err := s.usersRepo.GetByHandleIncludingDeleted(ctx, handle); err == nil {
 		return nil, apperr.Conflict("handle already taken")
 	}
 
@@ -149,6 +164,17 @@ func (s *Service) Register(ctx context.Context, handle, password, displayName st
 // success. It returns the same generic Unauthorized ("invalid credentials") for an
 // unknown handle, an OAuth-only account with no password, and a wrong password, so
 // callers cannot distinguish which check failed.
+//
+// A successful login inside an account's deletion grace period cancels the
+// deletion. That is the entire cancellation mechanism -- there is no CancelDeletion
+// RPC and no new entry in the interceptor's publicMethods allowlist, because
+// "prove you are still you" is exactly what logging in already is.
+//
+// This is why the lookup uses GetByHandleIncludingDeleted: the ordinary getter
+// filters deleted_at IS NULL, so a user inside their grace period would be told
+// "invalid credentials" and would have no way to come back. It is also why the
+// bcrypt comparison happens before anything reacts to DeletedAt -- an attacker must
+// not be able to probe which accounts are pending deletion.
 func (s *Service) LoginPassword(ctx context.Context, handle, password string) (*Tokens, error) {
 	// Reject early when the identifier is locked out. The counter is keyed on the
 	// submitted handle regardless of whether the account exists, so brute-forcing a
@@ -159,7 +185,7 @@ func (s *Service) LoginPassword(ctx context.Context, handle, password string) (*
 		}
 	}
 
-	user, err := s.usersRepo.GetByHandle(ctx, handle)
+	user, err := s.usersRepo.GetByHandleIncludingDeleted(ctx, handle)
 	if err != nil {
 		s.recordLoginFailure(ctx, handle)
 		return nil, apperr.Unauthorized("invalid credentials")
@@ -175,11 +201,64 @@ func (s *Service) LoginPassword(ctx context.Context, handle, password string) (*
 		return nil, apperr.Unauthorized("invalid credentials")
 	}
 
+	if err := s.cancelPendingDeletion(ctx, user); err != nil {
+		return nil, err
+	}
+
 	if s.lockout != nil {
 		_ = s.lockout.ClearAttempts(ctx, handle)
 	}
 
 	return s.issueTokens(ctx, user)
+}
+
+// cancelPendingDeletion undoes a pending account deletion after credentials have
+// already been verified, and refuses the login outright when the account is past
+// saving.
+//
+// Three cases, and the middle one is the subtle one:
+//
+//   - not deleted: nothing to do.
+//   - deleted and past purge_after: the purger is merely lagging behind its ticker.
+//     The account is conceptually gone, so it must not be resurrected by a login
+//     that happens to land in the window; return the same generic error as any
+//     other failure.
+//   - deleted and inside the grace period: restore it. CancelDeletion reports
+//     rowsAffected == 0 when the purger won the race between the read and the write,
+//     which collapses into the previous case.
+//
+// It must be called only after the password (or provider exchange) has been
+// verified, so that it cannot be used to probe deletion state.
+func (s *Service) cancelPendingDeletion(ctx context.Context, user *users.User) error {
+	if user.DeletedAt == nil {
+		return nil
+	}
+	if user.PurgeAfter == nil || !user.PurgeAfter.After(time.Now()) {
+		return apperr.Unauthorized("invalid credentials")
+	}
+
+	restored, err := s.usersRepo.CancelDeletion(ctx, user.ID)
+	if err != nil {
+		return apperr.Internal("failed to cancel account deletion", err)
+	}
+	if !restored {
+		return apperr.Unauthorized("invalid credentials")
+	}
+
+	// All three keys, unconditionally: the cached copy still says deleted.
+	_ = s.usersRepo.InvalidateCacheFor(ctx, user.ID, user.Handle)
+	user.DeletedAt = nil
+	user.PurgeAfter = nil
+
+	if s.audit != nil {
+		_ = s.audit.Log(ctx, audit.Event{
+			UserID:       user.ID.String(),
+			Action:       users.AuditAccountDeleteCancelled,
+			ResourceID:   user.ID.String(),
+			ResourceType: "user",
+		})
+	}
+	return nil
 }
 
 // recordLoginFailure counts a failed login attempt for handle when lockout is
@@ -344,7 +423,11 @@ func (s *Service) CompleteOAuth(ctx context.Context, provider, code, state, redi
 		return nil, apperr.Unauthorized("oauth exchange failed")
 	}
 
-	user, err := s.usersRepo.GetByOAuth(ctx, provider, userInfo.ID)
+	// Including-deleted, for the same reason as LoginPassword: this is the OAuth
+	// account's only way back inside the grace period. A successful provider
+	// exchange is the re-authentication here, and it has already happened above --
+	// so, as with bcrypt, deletion state is only consulted once identity is proven.
+	user, err := s.usersRepo.GetByOAuthIncludingDeleted(ctx, provider, userInfo.ID)
 	if err != nil {
 		if !apperr.IsNotFound(err) {
 			return nil, apperr.Internal("failed to look up oauth user", err)
@@ -376,6 +459,8 @@ func (s *Service) CompleteOAuth(ctx context.Context, provider, code, state, redi
 		if err := s.usersRepo.Create(ctx, user); err != nil {
 			return nil, apperr.Internal("failed to create user", err)
 		}
+	} else if err := s.cancelPendingDeletion(ctx, user); err != nil {
+		return nil, err
 	}
 
 	return s.issueTokens(ctx, user)
@@ -395,7 +480,9 @@ func (s *Service) uniqueHandle(ctx context.Context, email, name string) (string,
 
 	candidate := base
 	for i := 2; i < 100000; i++ {
-		_, err := s.usersRepo.GetByHandle(ctx, candidate)
+		// Including-deleted for the same reason as Register: a handle held by a
+		// pending-deletion account is taken, not free.
+		_, err := s.usersRepo.GetByHandleIncludingDeleted(ctx, candidate)
 		if err != nil {
 			if apperr.IsNotFound(err) {
 				return candidate, nil

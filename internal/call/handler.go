@@ -23,11 +23,13 @@ type channelAccess interface {
 	GuildIDFor(ctx context.Context, channelID uuid.UUID) (uuid.UUID, error)
 }
 
-// guildAccess is the guild-scoped half of the gate. Bans live on the guild, not
-// the channel, so refusing a banned user requires resolving the channel's guild
-// first -- which is why this is a second interface rather than two methods on one.
+// guildAccess is the guild-scoped half of the gate. Bans and timeouts live on the
+// guild, not the channel, so refusing a banned or silenced user requires resolving
+// the channel's guild first -- which is why this is a second interface rather than
+// two methods on one.
 type guildAccess interface {
 	IsBanned(ctx context.Context, guildID, userID uuid.UUID) (bool, error)
+	IsTimedOut(ctx context.Context, guildID, userID uuid.UUID) (bool, error)
 }
 
 // Handler is the CallService gRPC server. It owns no state beyond its
@@ -134,6 +136,19 @@ func (h *Handler) requireMember(ctx context.Context, roomID string) (string, err
 	}
 	if banned {
 		return "", errors.ToGRPCError(errors.Forbidden("you are banned from this guild"))
+	}
+
+	// A timeout is "this member is silenced for a while", and until now it was
+	// stored by TimeoutMember and read by nothing -- a timed-out member could join
+	// voice and talk. Refusing the join is the only enforcement the API can apply:
+	// there is no API->SFU control path, so a session already in the call is not cut
+	// mid-sentence, and the timeout takes hold on the next join or token refresh.
+	timedOut, err := h.guilds.IsTimedOut(ctx, guildID, userUUID)
+	if err != nil {
+		return "", errors.ToGRPCError(errors.Internal("failed to check timeout status", err))
+	}
+	if timedOut {
+		return "", errors.ToGRPCError(errors.Forbidden("you are timed out in this guild"))
 	}
 
 	return userID, nil

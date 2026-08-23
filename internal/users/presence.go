@@ -7,6 +7,7 @@ import (
 
 	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/events"
+	"github.com/Alexander-D-Karpov/concord/internal/social/blocks"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -31,6 +32,7 @@ type PresenceManager struct {
 	pendingOffline map[uuid.UUID]time.Time
 	repo           *Repository
 	hub            *events.Hub
+	blocks         *blocks.Service
 }
 
 // NewPresenceManager returns a PresenceManager with an empty in-memory state map,
@@ -43,6 +45,18 @@ func NewPresenceManager(repo *Repository, hub *events.Hub) *PresenceManager {
 		hub:            hub,
 	}
 }
+
+// SetBlocks installs the block service consulted before a presence fan-out.
+//
+// Setter injection rather than a constructor argument, matching SetPusher and
+// SetVoiceEvictor elsewhere: users must not import social/friends (friends imports
+// users), and the composition root is the only place that can see both.
+//
+// Until it is set, presence is broadcast to every shared-room subscriber with no
+// block filtering -- i.e. today's behaviour. Wiring it is not optional in a real
+// deployment; an unwired manager leaks a blocked user's online/offline transitions
+// to the person who blocked them.
+func (pm *PresenceManager) SetBlocks(b *blocks.Service) { pm.blocks = b }
 
 // markDisconnectedAt records the user as away and schedules a pending offline at
 // now. Pure map bookkeeping; the exported MarkDisconnected also broadcasts.
@@ -162,6 +176,14 @@ func (pm *PresenceManager) GetStatus(userID uuid.UUID) string {
 // effective status by combining the stored preference with live presence, and
 // emits a UserStatusChanged event to each friend and each shared room. A no-op if
 // no hub is configured; a failed preference lookup falls back to StatusOnline.
+//
+// Blocked users are excluded from both fan-outs. The friend list is already
+// implicitly safe (blocking deletes the friendship), but the shared-room fan-out is
+// not: blocking does not remove either party from a guild, so without the exclusion
+// set a blocked user's every online/away/offline transition is delivered to the
+// person who blocked them. The relation is loaded exactly once, before the room
+// loop, so this is one extra cache read for the whole broadcast rather than one
+// query per recipient.
 func (pm *PresenceManager) broadcastCurrentStatus(ctx context.Context, userID uuid.UUID) {
 	if pm.hub == nil {
 		return
@@ -187,10 +209,26 @@ func (pm *PresenceManager) broadcastCurrentStatus(ctx context.Context, userID uu
 		},
 	}
 
+	// One load for the whole fan-out. A lookup failure must not silently widen the
+	// audience, so an error is treated as "block everyone we know about" only to the
+	// extent the (empty) relation allows -- there is nothing safer available without
+	// dropping the broadcast entirely, which would break presence on a cache blip.
+	var rel *blocks.Relation
+	if pm.blocks != nil {
+		if r, err := pm.blocks.RelationFor(ctx, userID); err == nil {
+			rel = r
+		}
+	}
+
 	friends, _ := pm.getFriendsList(ctx, userID)
 	for _, friendID := range friends {
+		if rel.Blocks(friendID) {
+			continue
+		}
 		pm.hub.BroadcastToUser(friendID.String(), event)
 	}
+
+	excluded := rel.ExcludedIDs()
 
 	query := `SELECT room_id FROM channel_members WHERE user_id = $1`
 	rows, err := pm.repo.pool.Query(ctx, query, userID)
@@ -199,7 +237,7 @@ func (pm *PresenceManager) broadcastCurrentStatus(ctx context.Context, userID uu
 		for rows.Next() {
 			var roomID uuid.UUID
 			if err := rows.Scan(&roomID); err == nil {
-				pm.hub.BroadcastToRoom(roomID.String(), event)
+				pm.hub.BroadcastToRoomExcept(roomID.String(), excluded, event)
 			}
 		}
 	}

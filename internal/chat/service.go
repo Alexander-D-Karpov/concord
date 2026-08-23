@@ -19,6 +19,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/slowmode"
 	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/Alexander-D-Karpov/concord/internal/perms"
+	"github.com/Alexander-D-Karpov/concord/internal/social/blocks"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -45,10 +46,50 @@ type Service struct {
 	editReader *editing.Reader
 	push       MessagePusher
 	perms      perms.Checker
+	blocks     *blocks.Service
 }
 
 // SetPusher installs the push notifier used to notify room members of new messages.
 func (s *Service) SetPusher(p MessagePusher) { s.push = p }
+
+// SetBlocks installs the block service used by BlockedUserIDs.
+//
+// Room chat does not refuse a send because of a block -- a block is a two-party
+// relation and a channel is not -- so this is a read-side helper only. Until it is
+// set, BlockedUserIDs reports an empty set.
+func (s *Service) SetBlocks(b *blocks.Service) { s.blocks = b }
+
+// BlockedUserIDs returns the caller's symmetric block set: everyone they have
+// blocked plus everyone who has blocked them.
+//
+// Room message reads deliberately do not filter blocked authors server-side.
+// Anti-joining blocked_users into all eight message read paths would cost a join
+// per page, destroy reply and thread context (a reply to a hidden message becomes
+// an orphan), and still not be what most clients want. This returns the whole set
+// in one cached lookup so a client can collapse or grey out locally -- the cheap
+// correct primitive, rather than a block check per message.
+func (s *Service) BlockedUserIDs(ctx context.Context) ([]string, error) {
+	userID := interceptor.GetUserID(ctx)
+	if userID == "" {
+		return nil, errors.Unauthorized("user not authenticated")
+	}
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, errors.BadRequest("invalid user id")
+	}
+	if s.blocks == nil {
+		return nil, nil
+	}
+	rel, err := s.blocks.RelationFor(ctx, userUUID)
+	if err != nil {
+		return nil, errors.Internal("failed to load block relation", err)
+	}
+	out := make([]string, 0, len(rel.Outgoing)+len(rel.Incoming))
+	for id := range rel.ExcludedIDs() {
+		out = append(out, id)
+	}
+	return out, nil
+}
 
 // SetPermissionChecker installs the permission checker used to authorize sending
 // and moderating messages. The composition root must call it.
@@ -212,9 +253,14 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 	}
 
 	// Settings are guild-scoped, so resolve the channel's guild first. The word
-	// filter reads from here.
-	settings, err := s.guildSettingsForChannel(ctx, roomUUID)
+	// filter and the timeout check both read from here.
+	guildID, settings, err := s.guildSettingsForChannel(ctx, roomUUID)
 	if err != nil {
+		return nil, err
+	}
+
+	// Before slow mode, which has a side effect. See requireNotTimedOut.
+	if err := s.requireNotTimedOut(ctx, guildID, authorUUID); err != nil {
 		return nil, err
 	}
 
@@ -251,17 +297,33 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 		return nil, errors.Internal("failed to create message", err)
 	}
 
+	// Mentions are resolved against the author's already-resolved permissions, so
+	// @everyone/@here and role pings are gated without a second permission query
+	// that could disagree with the one that authorized the send.
+	//
+	// A ping the author may not send is stripped, never rejected: losing a message
+	// because it happened to contain "@everyone lunch?" is worse than a downgraded
+	// ping, and refusing would leak the permission map back to the sender.
 	resolved := params.MentionIDs
+	var mentionResult mentions.Result
 	if s.mentions != nil {
-		r, err := s.mentions.Parse(ctx, params.Content, params.MentionIDs)
+		r, err := s.mentions.ParseMentions(ctx,
+			mentions.Scope{ChannelID: roomUUID, AuthorPerms: authorPerms},
+			params.Content, params.MentionIDs)
 		if err != nil {
 			s.hub.Logger().Warn("mention parse failed", zap.Error(err))
-		} else {
-			resolved = r
+		}
+		mentionResult = r
+		resolved = r.Users
+		if r.DroppedBroad || r.DroppedRoles > 0 {
+			s.hub.Logger().Info("stripped mentions the author may not send",
+				zap.String("message_id", strconv.FormatInt(msg.ID, 10)),
+				zap.Bool("broad", r.DroppedBroad),
+				zap.Int("roles", r.DroppedRoles))
 		}
 	}
-	if len(resolved) > 0 {
-		if err := s.repo.CreateMentions(ctx, msg.ID, resolved); err != nil {
+	if !mentionResult.Empty() {
+		if err := s.mentions.Store(ctx, msg.ID, mentionResult); err != nil {
 			return nil, errors.Internal("failed to create mentions", err)
 		}
 		msg.Mentions = resolved
@@ -420,10 +482,22 @@ func (s *Service) EditMessage(ctx context.Context, roomID string, messageID int6
 	}
 
 	// Apply the guild's word filter to edited content too, so an edit cannot bypass it.
-	settings, err := s.guildSettingsForChannel(ctx, msg.RoomID)
+	guildID, settings, err := s.guildSettingsForChannel(ctx, msg.RoomID)
 	if err != nil {
 		return nil, err
 	}
+
+	// A timeout must cover edits, not just sends: otherwise a silenced member simply
+	// rewrites one of their old messages into whatever they wanted to say next, and
+	// the timeout is decorative.
+	authorUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, errors.BadRequest("invalid user id")
+	}
+	if err := s.requireNotTimedOut(ctx, guildID, authorUUID); err != nil {
+		return nil, err
+	}
+
 	content = censorWords(content, settings.WordFilters)
 
 	msg.Content = content
@@ -950,17 +1024,47 @@ func (s *Service) GetEditHistory(ctx context.Context, roomID string, messageID i
 	return s.editReader.ListRoom(ctx, messageID)
 }
 
+// requireNotTimedOut refuses a write by a member who is currently timed out in the
+// guild owning channelID.
+//
+// This is the chat half of "mutes are unenforced", and TimeoutUntil is the right
+// mechanism for it -- not guild_voice_mutes. See the comment on
+// guilds.Repository.IsVoiceMuted for why those two are separate concepts. A timeout
+// is granted by MODERATE_MEMBERS and is explicitly "silence this member for a
+// while"; it was already stored by TimeoutMember and then never read by anything,
+// so a moderator could time a user out and watch them keep posting.
+//
+// Placement is load-bearing at both call sites: it must run after the permission
+// resolution (so a non-member gets the membership answer, not a timeout answer) and
+// before slowmode.CheckAndStamp, because CheckAndStamp has a side effect -- a
+// rejection after it would silently burn the timed-out user's slow-mode budget and
+// then reject them anyway.
+func (s *Service) requireNotTimedOut(ctx context.Context, guildID, userID uuid.UUID) error {
+	timedOut, err := s.guilds.IsTimedOut(ctx, guildID, userID)
+	if err != nil {
+		return errors.Internal("failed to check timeout status", err)
+	}
+	if timedOut {
+		return errors.Forbidden("you are timed out in this guild")
+	}
+	return nil
+}
+
 // guildSettingsForChannel resolves the settings of the guild owning channelID.
 // Settings moved from per-room to per-guild when rooms became channels, so every
 // read needs this extra hop.
-func (s *Service) guildSettingsForChannel(ctx context.Context, channelID uuid.UUID) (guilds.GuildSettings, error) {
+//
+// The owning guild id is returned alongside the settings because callers that need
+// the settings almost always also need the guild for a moderation check, and
+// resolving it twice would be two lookups for one answer that cannot disagree.
+func (s *Service) guildSettingsForChannel(ctx context.Context, channelID uuid.UUID) (uuid.UUID, guilds.GuildSettings, error) {
 	guildID, err := s.channels.GuildIDFor(ctx, channelID)
 	if err != nil {
-		return guilds.GuildSettings{}, errors.Internal("failed to resolve channel guild", err)
+		return uuid.Nil, guilds.GuildSettings{}, errors.Internal("failed to resolve channel guild", err)
 	}
 	settings, err := s.guilds.GetSettings(ctx, guildID)
 	if err != nil {
-		return guilds.GuildSettings{}, errors.Internal("failed to load guild settings", err)
+		return uuid.Nil, guilds.GuildSettings{}, errors.Internal("failed to load guild settings", err)
 	}
-	return settings, nil
+	return guildID, settings, nil
 }

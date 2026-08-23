@@ -78,6 +78,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/registry"
 	"github.com/Alexander-D-Karpov/concord/internal/retention"
 	"github.com/Alexander-D-Karpov/concord/internal/roles"
+	"github.com/Alexander-D-Karpov/concord/internal/social/blocks"
 	"github.com/Alexander-D-Karpov/concord/internal/social/friends"
 	"github.com/Alexander-D-Karpov/concord/internal/storage"
 	"github.com/Alexander-D-Karpov/concord/internal/stream"
@@ -245,7 +246,13 @@ func run() error {
 
 	eventsHub := events.NewHub(logger, database.Pool, aside)
 
+	// Blocking is enforced by four independent call paths (DMs, chat reads,
+	// presence fan-out, friend requests), so the relation lives in its own leaf
+	// package they can all reach without a cycle.
+	blocksService := blocks.NewService(database.Pool, cacheClient)
+
 	presenceManager := users.NewPresenceManager(usersRepo, eventsHub)
+	presenceManager.SetBlocks(blocksService)
 	defer presenceManager.Stop()
 
 	usersService := users.NewService(usersRepo, eventsHub, presenceManager, cfg.Storage.Path, cfg.Storage.URL)
@@ -280,6 +287,7 @@ func run() error {
 	messagesRepo := chat.NewRepository(database.Pool, snowflakeGen)
 	chatService := chat.NewService(messagesRepo, channelsRepo, guildsRepo, eventsHub, aside, slowmodeSvc, mentionParser, editRecorder, editReader)
 	chatService.SetPermissionChecker(permsService)
+	chatService.SetBlocks(blocksService)
 	chatHandler := chat.NewHandler(chatService, storageService, readTrackingSvc, typingSvc)
 
 	invitesRepo := invites.NewRepository(database.Pool)
@@ -323,6 +331,11 @@ func run() error {
 	retentionService := retention.NewService(database.Pool, logger)
 	go retentionService.RunPurger(ctx, time.Hour)
 
+	// Deleted accounts are reversible for a grace period and only then erased, so
+	// something has to do the erasing. Without this the grace period never ends.
+	go users.NewPurger(database.Pool, logger, cfg.Storage.Path, cfg.Storage.URL).
+		RunPurger(ctx, time.Hour)
+
 	featuresAggregator := features.NewAggregator(featuresService, pollsService, slowmodeSvc)
 
 	friendsRepo := friends.NewRepository(database.Pool)
@@ -332,6 +345,7 @@ func run() error {
 	friendsService := friends.NewService(friendsRepo, eventsHub, usersRepo, presenceManager)
 	friendsHandler := friends.NewHandler(friendsService)
 	friendsService.SetKeyRotator(voiceAssignService)
+	friendsService.SetBlocks(blocksService)
 
 	// Moderation itself lives in GuildsService; AdminService is now only the audit
 	// trail reader. Both sides of that split share one logger, so a ban recorded by
@@ -350,6 +364,7 @@ func run() error {
 	dmHandler := dm.NewHandler(dmService, storageService)
 	dmHandler.SetReadTrackingService(readTrackingSvc)
 	dmHandler.SetTypingService(typingSvc)
+	dmService.SetBlocks(blocksService)
 
 	if cfg.Push.Enabled {
 		senders := buildPushSenders(ctx, cfg.Push, logger)

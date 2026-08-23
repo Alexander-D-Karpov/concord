@@ -718,9 +718,17 @@ func (r *Repository) DeleteDraft(ctx context.Context, userID uuid.UUID, roomID, 
 	return err
 }
 
-// NotifOverrideRow is a per-user notification override for a room or channel.
-// MuteUntil is nil when not muted; SuppressEveryone drops @everyone pings.
+// NotifOverrideRow is a per-user notification override at one scope.
+//
+// Exactly one of GuildID / RoomID / ChannelID identifies the scope, and all
+// three nil is the user's global default -- the weakest layer of the precedence
+// chain resolved by internal/push/notify. RoomID names a *guild channel*
+// (migration 024 kept the column name); ChannelID names a DM channel.
+//
+// MuteUntil is nil when not muted; SuppressEveryone drops @everyone/@here pings
+// without silencing the scope outright.
 type NotifOverrideRow struct {
+	GuildID          *uuid.UUID
 	RoomID           *uuid.UUID
 	ChannelID        *uuid.UUID
 	OverrideLevel    string
@@ -728,24 +736,56 @@ type NotifOverrideRow struct {
 	SuppressEveryone bool
 }
 
-// UpsertNotificationOverride saves or replaces the user's override for a
-// room/channel, using the same COALESCE-to-sentinel unique key as drafts so NULL
-// scopes still upsert correctly.
+// UpsertNotificationOverride saves or replaces the user's override for a guild
+// channel or DM channel.
+//
+// It is the guild_id-unaware form kept for existing callers; it writes a NULL
+// guild_id, which under the repaired unique key means "channel scope" (or, with
+// both ids nil, the user's global default). Use UpsertNotificationOverrideScoped
+// to write a guild-wide override.
 func (r *Repository) UpsertNotificationOverride(ctx context.Context, userID uuid.UUID, roomID, channelID *uuid.UUID, level string, muteUntil *time.Time, suppress bool) error {
+	return r.UpsertNotificationOverrideScoped(ctx, userID, nil, roomID, channelID, level, muteUntil, suppress)
+}
+
+// UpsertNotificationOverrideScoped saves or replaces the user's override at an
+// explicit scope.
+//
+// The ON CONFLICT target must list the same four expressions, in the same order,
+// as idx_notification_overrides_user_target (migration 037). guild_id is part of
+// that key: without it, a user's override for guild A, their override for guild
+// B and their global default all collapse onto one row and silently overwrite
+// each other, because all three have room_id and channel_id NULL.
+func (r *Repository) UpsertNotificationOverrideScoped(
+	ctx context.Context,
+	userID uuid.UUID,
+	guildID, roomID, channelID *uuid.UUID,
+	level string,
+	muteUntil *time.Time,
+	suppress bool,
+) error {
 	_, err := r.pool.Exec(ctx,
-		`INSERT INTO notification_overrides (user_id, room_id, channel_id, override_level, mute_until, suppress_everyone)
-		 VALUES ($1,$2,$3,$4,$5,$6)
-		 ON CONFLICT (user_id, COALESCE(room_id, '00000000-0000-0000-0000-000000000000'::uuid), COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid))
-		 DO UPDATE SET override_level = $4, mute_until = $5, suppress_everyone = $6`,
-		userID, roomID, channelID, level, muteUntil, suppress)
+		`INSERT INTO notification_overrides (user_id, guild_id, room_id, channel_id, override_level, mute_until, suppress_everyone)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7)
+		 ON CONFLICT (user_id,
+		              COALESCE(guild_id, '00000000-0000-0000-0000-000000000000'::uuid),
+		              COALESCE(room_id, '00000000-0000-0000-0000-000000000000'::uuid),
+		              COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid))
+		 DO UPDATE SET override_level = $5, mute_until = $6, suppress_everyone = $7`,
+		userID, guildID, roomID, channelID, level, muteUntil, suppress)
 	return err
 }
 
-// ListNotificationOverrides returns all of the user's notification overrides. Rows
-// that fail to scan are skipped.
+// ListNotificationOverrides returns all of the user's notification overrides
+// across every scope.
+//
+// override_level is nullable, so it is read through COALESCE rather than scanned
+// into a string: a NULL would fail the scan and, because the old loop skipped
+// unscannable rows, silently drop an override the user had actually set.
 func (r *Repository) ListNotificationOverrides(ctx context.Context, userID uuid.UUID) ([]NotifOverrideRow, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT room_id, channel_id, override_level, mute_until, suppress_everyone
+		`SELECT guild_id, room_id, channel_id,
+		        COALESCE(override_level, 'default'), mute_until,
+		        COALESCE(suppress_everyone, false)
 		 FROM notification_overrides WHERE user_id = $1`, userID)
 	if err != nil {
 		return nil, err
@@ -755,12 +795,39 @@ func (r *Repository) ListNotificationOverrides(ctx context.Context, userID uuid.
 	var result []NotifOverrideRow
 	for rows.Next() {
 		var row NotifOverrideRow
-		if err := rows.Scan(&row.RoomID, &row.ChannelID, &row.OverrideLevel, &row.MuteUntil, &row.SuppressEveryone); err != nil {
-			continue
+		if err := rows.Scan(&row.GuildID, &row.RoomID, &row.ChannelID,
+			&row.OverrideLevel, &row.MuteUntil, &row.SuppressEveryone); err != nil {
+			return nil, err
 		}
 		result = append(result, row)
 	}
-	return result, nil
+	return result, rows.Err()
+}
+
+// GuildDefaultNotificationLevel returns a guild's default_notification_level,
+// falling back to "all" for a guild with no settings row. It is the weakest
+// layer of the precedence chain and the only one an operator, rather than the
+// recipient, controls.
+func (r *Repository) GuildDefaultNotificationLevel(ctx context.Context, guildID uuid.UUID) (string, error) {
+	var level string
+	err := r.pool.QueryRow(ctx,
+		`SELECT COALESCE(default_notification_level, 'all') FROM guild_settings WHERE guild_id = $1`,
+		guildID).Scan(&level)
+	if err != nil {
+		return "all", nil //nolint:nilerr // absent settings row means the default
+	}
+	return level, nil
+}
+
+// SetGuildDefaultNotificationLevel sets a guild's default notification level.
+// Only 'all' and 'mentions' are accepted by the column's CHECK -- a guild may
+// not default its members to silence.
+func (r *Repository) SetGuildDefaultNotificationLevel(ctx context.Context, guildID uuid.UUID, level string) error {
+	_, err := r.pool.Exec(ctx,
+		`INSERT INTO guild_settings (guild_id, default_notification_level) VALUES ($1, $2)
+		 ON CONFLICT (guild_id) DO UPDATE SET default_notification_level = $2, updated_at = NOW()`,
+		guildID, level)
+	return err
 }
 
 // MediaAttachmentRow is one message attachment; Width/Height are nil for

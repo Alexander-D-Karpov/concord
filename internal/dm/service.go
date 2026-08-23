@@ -14,6 +14,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/editing"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/mentions"
+	"github.com/Alexander-D-Karpov/concord/internal/social/blocks"
 	"github.com/Alexander-D-Karpov/concord/internal/users"
 	"github.com/Alexander-D-Karpov/concord/internal/voiceassign"
 	"github.com/google/uuid"
@@ -45,10 +46,20 @@ type Service struct {
 	cache       *cache.AsidePattern
 	logger      *zap.Logger
 	push        MessagePusher
+	blocks      *blocks.Service
 }
 
 // SetPusher installs the push notifier used to notify the other participant of new messages.
 func (s *Service) SetPusher(p MessagePusher) { s.push = p }
+
+// SetBlocks installs the block service enforced on DM open, send, and fan-out.
+//
+// Setter injection rather than a constructor argument because dm cannot import
+// social/friends (friends imports users, which dm also imports) and because the
+// composition root is the only place that sees both. Until it is set, blocking is
+// not enforced on DMs -- i.e. today's behaviour, where a blocked user can still
+// open a channel and message you. Wiring it is not optional in a real deployment.
+func (s *Service) SetBlocks(b *blocks.Service) { s.blocks = b }
 
 // NewService assembles the DM Service from its collaborators. A nil aside
 // disables caching; presence and mentions may also be nil, degrading gracefully.
@@ -133,6 +144,13 @@ func (s *Service) decorateChannelStatuses(channels []*DMChannelWithUser) {
 // GetOrCreateDM returns (creating if needed) the DM channel between the caller
 // and otherUserID. It rejects self-DMs (BadRequest) and requires the other user
 // to exist (NotFound), relying on the repo's canonical pairing to dedupe.
+//
+// A blocked pair -- in either direction -- gets the same NotFound("user not found")
+// as a nonexistent account, byte for byte. That is deliberate: a distinct "you are
+// blocked" error turns this RPC into an oracle that reports, on demand, whether a
+// given user has blocked you, which is exactly the information a blocked person is
+// trying to obtain. The cost is that blocking someone you have blocked also reads
+// as "user not found" to you; that asymmetry is worth less than the leak.
 func (s *Service) GetOrCreateDM(ctx context.Context, otherUserID string) (*DMChannel, error) {
 	userID := interceptor.GetUserID(ctx)
 	if userID == "" {
@@ -156,6 +174,16 @@ func (s *Service) GetOrCreateDM(ctx context.Context, otherUserID string) (*DMCha
 	_, err = s.usersRepo.GetByID(ctx, user2UUID)
 	if err != nil {
 		return nil, errors.NotFound("user not found")
+	}
+
+	if s.blocks != nil {
+		blocked, err := s.blocks.IsBlocked(ctx, user1UUID, user2UUID)
+		if err != nil {
+			return nil, errors.Internal("failed to check block status", err)
+		}
+		if blocked {
+			return nil, errors.NotFound("user not found")
+		}
 	}
 
 	channel, err := s.repo.GetOrCreate(ctx, user1UUID, user2UUID)
@@ -252,18 +280,69 @@ func (s *Service) checkParticipant(ctx context.Context, channelID string) (uuid.
 		return uuid.Nil, uuid.Nil, errors.Internal("failed to check participation", err)
 	}
 	if !isParticipant {
-		return uuid.Nil, uuid.Nil, errors.Forbidden("not a participant")
+		return uuid.Nil, uuid.Nil, notAParticipantErr()
 	}
 	return channelUUID, userUUID, nil
+}
+
+// notAParticipantErr is the exact error checkParticipant returns when the caller is
+// not in the channel. It is named because the block check reuses it verbatim: a
+// sender who has been blocked must get an error indistinguishable from the channel
+// having been closed underneath them.
+func notAParticipantErr() error { return errors.Forbidden("not a participant") }
+
+// checkNotBlocked rejects a write to a DM channel whose peer is on either side of a
+// block, and is the single place that decides how much to admit.
+//
+// Outgoing ("I blocked them") is answered honestly: the caller performed the block,
+// so telling them costs nothing and a silent failure would be a worse bug report.
+// Incoming ("they blocked me") returns notAParticipantErr verbatim, so it cannot be
+// told apart from a closed channel -- an error that said "blocked" would let anyone
+// poll this endpoint to learn who has blocked them, and would confirm the block the
+// moment it was applied.
+//
+// Deniability is best-effort and knowingly imperfect: a peer whose DM worked
+// yesterday and fails today can infer something changed. Closing that fully would
+// require a fake write path that accepts and discards the message, which is a
+// louder failure (the message vanishes on reload) and breaks client retry logic.
+func (s *Service) checkNotBlocked(ctx context.Context, channelUUID, userUUID uuid.UUID) error {
+	if s.blocks == nil {
+		return nil
+	}
+	other, err := s.GetOtherParticipant(ctx, channelUUID, userUUID)
+	if err != nil {
+		return err
+	}
+	outgoing, incoming, err := s.blocks.Check(ctx, userUUID, other)
+	if err != nil {
+		return errors.Internal("failed to check block status", err)
+	}
+	if outgoing {
+		return errors.Forbidden("you have blocked this user")
+	}
+	if incoming {
+		return notAParticipantErr()
+	}
+	return nil
 }
 
 // SendMessage persists a DM message from the caller (a participant), resolving
 // mentions from content plus the provided hint ids (falling back to the raw
 // hints if parsing fails). After insert it invalidates the channel cache and
 // broadcasts DmMessageCreated to both participants.
+//
+// A blocked pair cannot use an existing channel: the block is checked after
+// participation and before anything is persisted (see checkNotBlocked). Existing
+// history stays readable -- retroactively hiding it would destroy reply and thread
+// context for both sides, and collapsing a blocked author's messages is a client
+// decision made from the block set, not a server one made per message.
 func (s *Service) SendMessage(ctx context.Context, channelID, content string, replyToID string, attachments []DMAttachment, mentionUserIDs []string) (*DMMessage, error) {
 	channelUUID, userUUID, err := s.checkParticipant(ctx, channelID)
 	if err != nil {
+		return nil, err
+	}
+
+	if err := s.checkNotBlocked(ctx, channelUUID, userUUID); err != nil {
 		return nil, err
 	}
 
@@ -872,6 +951,11 @@ func (s *Service) GetCallStatus(ctx context.Context, channelID string) (*DMCall,
 // broadcastMessageCreated delivers a DmMessageCreated event to both channel
 // participants individually. It no-ops if the channel can't be loaded or no hub
 // is set.
+//
+// The recipient is re-checked against the block relation here even though
+// SendMessage already refused blocked pairs. Belt and braces: a block applied
+// between the send check and this fan-out would otherwise deliver one last message
+// live, and this is the only place that can still catch it.
 func (s *Service) broadcastMessageCreated(ctx context.Context, channelID uuid.UUID, msg *DMMessage) {
 	channel, _ := s.repo.GetByID(ctx, channelID)
 	if channel == nil || s.hub == nil {
@@ -887,6 +971,12 @@ func (s *Service) broadcastMessageCreated(ctx context.Context, channelID uuid.UU
 				Message:   dmMessageToProto(msg),
 			},
 		},
+	}
+
+	if s.blocks != nil {
+		if blocked, err := s.blocks.IsBlocked(ctx, channel.User1ID, channel.User2ID); err == nil && blocked {
+			return
+		}
 	}
 
 	s.hub.BroadcastToUser(channel.User1ID.String(), event)
@@ -1032,6 +1122,38 @@ func (s *Service) broadcastMessageUnpinned(ctx context.Context, channelID uuid.U
 
 	s.hub.BroadcastToUser(channel.User1ID.String(), event)
 	s.hub.BroadcastToUser(channel.User2ID.String(), event)
+}
+
+// BlockedUserIDs returns the caller's symmetric block set: everyone they have
+// blocked plus everyone who has blocked them.
+//
+// It exists so message reads can be filtered without an N+1. Read paths
+// deliberately do not hide a blocked user's existing messages server-side --
+// retroactive hiding shreds reply and thread context, and the decision of whether
+// to collapse or grey out belongs to the client. This is the cheap correct
+// primitive for that: one cached lookup for a whole page of messages, instead of a
+// block check per message.
+func (s *Service) BlockedUserIDs(ctx context.Context) ([]string, error) {
+	userID := interceptor.GetUserID(ctx)
+	if userID == "" {
+		return nil, errors.Unauthorized("user not authenticated")
+	}
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, errors.BadRequest("invalid user id")
+	}
+	if s.blocks == nil {
+		return nil, nil
+	}
+	rel, err := s.blocks.RelationFor(ctx, userUUID)
+	if err != nil {
+		return nil, errors.Internal("failed to load block relation", err)
+	}
+	out := make([]string, 0, len(rel.Outgoing)+len(rel.Incoming))
+	for id := range rel.ExcludedIDs() {
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 // GetOtherParticipant returns the id of the channel's other participant relative

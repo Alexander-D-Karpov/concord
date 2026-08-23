@@ -29,6 +29,7 @@ type User struct {
 	OAuthSubject       *string
 	CreatedAt          time.Time
 	DeletedAt          *time.Time
+	PurgeAfter         *time.Time
 	StatusPreference   string
 }
 
@@ -88,7 +89,7 @@ func (r *Repository) userStatusCacheKey(id uuid.UUID) string {
 }
 
 // userFullColumns is the SELECT column list matching scanFullUser's scan order.
-const userFullColumns = `id, handle, display_name, avatar_url, avatar_thumbnail_url, bio, status, password_hash, oauth_provider, oauth_subject, created_at, deleted_at`
+const userFullColumns = `id, handle, display_name, avatar_url, avatar_thumbnail_url, bio, status, password_hash, oauth_provider, oauth_subject, created_at, deleted_at, purge_after`
 
 // scanFullUser scans a full user row (in userFullColumns order), mapping
 // pgx.ErrNoRows to a NotFound error.
@@ -99,7 +100,7 @@ func scanFullUser(row pgx.Row) (*User, error) {
 		&user.AvatarURL, &user.AvatarThumbnailURL,
 		&user.Bio, &user.Status, &user.PasswordHash,
 		&user.OAuthProvider, &user.OAuthSubject,
-		&user.CreatedAt, &user.DeletedAt,
+		&user.CreatedAt, &user.DeletedAt, &user.PurgeAfter,
 	)
 	if err == pgx.ErrNoRows {
 		return nil, errors.NotFound("user not found")
@@ -343,7 +344,7 @@ func (r *Repository) GetMultipleByIDs(ctx context.Context, ids []uuid.UUID) ([]*
 			&user.AvatarURL, &user.AvatarThumbnailURL,
 			&user.Bio, &user.Status, &user.PasswordHash,
 			&user.OAuthProvider, &user.OAuthSubject,
-			&user.CreatedAt, &user.DeletedAt,
+			&user.CreatedAt, &user.DeletedAt, &user.PurgeAfter,
 		); err != nil {
 			return nil, err
 		}
@@ -426,6 +427,10 @@ func (r *Repository) ListByIDs(ctx context.Context, ids []uuid.UUID) ([]*User, e
 // InvalidateCache evicts the user's cached record, handle mapping, and status. It
 // looks up the user to learn the handle key; if that lookup fails it still deletes
 // the ID-keyed record. A no-op when caching is disabled.
+//
+// Do NOT use this after soft-deleting a user: its GetByID filters deleted_at IS
+// NULL, so post-delete it takes the error branch and leaves the handle key alive.
+// Use InvalidateCacheFor, which needs no lookup.
 func (r *Repository) InvalidateCache(ctx context.Context, userID uuid.UUID) error {
 	if r.cache == nil {
 		return nil
@@ -439,6 +444,110 @@ func (r *Repository) InvalidateCache(ctx context.Context, userID uuid.UUID) erro
 		r.userHandleCacheKey(user.Handle),
 		r.userStatusCacheKey(userID),
 	)
+}
+
+// InvalidateCacheFor evicts all three of a user's cache keys unconditionally, using
+// a handle the caller already holds instead of looking one up.
+//
+// This exists because InvalidateCache cannot do the job once deleted_at is set, and
+// the resulting failure is both intermittent and ordered exactly wrong. Post-delete,
+// if user:<id> happens to be cold, InvalidateCache's GetByID misses the cache, hits
+// the deleted_at-filtered query, errors, and deletes only user:<id> -- leaving
+// user:handle:<h> pointing at the id. GetByHandle then resolves that stale key to
+// the id and calls GetByID, which now also misses and 404s. But if user:<id>
+// happened to be warm, GetByHandle returns the deleted user in full. Whether a
+// soft-deleted account stays readable by handle would depend on which of two keys
+// was warm. Callers that soft-delete must capture the handle before the write and
+// call this.
+func (r *Repository) InvalidateCacheFor(ctx context.Context, userID uuid.UUID, handle string) error {
+	if r.cache == nil {
+		return nil
+	}
+	return r.cache.Delete(ctx,
+		r.userCacheKey(userID),
+		r.userHandleCacheKey(handle),
+		r.userStatusCacheKey(userID),
+	)
+}
+
+// --- Account deletion ---
+
+// GracePeriod is how long a deleted account stays recoverable before the purger
+// may anonymise it. Fourteen days is long enough to cover a holiday and a
+// forgotten password reset, which are the two realistic "I changed my mind" paths.
+const GracePeriod = 14 * 24 * time.Hour
+
+// GetByHandleIncludingDeleted returns the user with the given handle even when the
+// account is soft-deleted, bypassing the read cache.
+//
+// This and GetByOAuthIncludingDeleted are the ONLY queries permitted to see
+// soft-deleted rows; every other read keeps the deleted_at IS NULL filter, which is
+// what makes a deletion request take effect everywhere at once. They exist for
+// exactly two callers: login (which must find the account in order to cancel the
+// deletion) and registration (which must keep the handle reserved).
+//
+// The cache bypass is not an optimisation: user:<id> may hold a pre-delete copy
+// with deleted_at nil, and a caller that trusted it would resurrect the account.
+func (r *Repository) GetByHandleIncludingDeleted(ctx context.Context, handle string) (*User, error) {
+	query := fmt.Sprintf(`SELECT %s FROM users WHERE handle = $1`, userFullColumns)
+	return scanFullUser(r.pool.QueryRow(ctx, query, handle))
+}
+
+// GetByOAuthIncludingDeleted returns the user matching the OAuth provider/subject
+// pair even when soft-deleted, bypassing the read cache. See
+// GetByHandleIncludingDeleted for why this exception exists.
+func (r *Repository) GetByOAuthIncludingDeleted(ctx context.Context, provider, subject string) (*User, error) {
+	query := fmt.Sprintf(`SELECT %s FROM users WHERE oauth_provider = $1 AND oauth_subject = $2`, userFullColumns)
+	return scanFullUser(r.pool.QueryRow(ctx, query, provider, subject))
+}
+
+// MarkDeleted soft-deletes the user and sets the purge deadline, returning that
+// deadline. It returns NotFound if the user is missing or already deleted, so a
+// double request cannot silently extend the grace period.
+//
+// deleted_at and purge_after are stamped from the same NOW() in one statement,
+// which is what keeps "deleted" and "recoverable until" from drifting apart.
+func (r *Repository) MarkDeleted(ctx context.Context, id uuid.UUID, grace time.Duration) (time.Time, error) {
+	var purgeAfter time.Time
+	err := r.pool.QueryRow(ctx, `
+		UPDATE users
+		SET deleted_at = NOW(), purge_after = NOW() + $2::interval
+		WHERE id = $1 AND deleted_at IS NULL
+		RETURNING purge_after
+	`, id, grace.String()).Scan(&purgeAfter)
+	if err == pgx.ErrNoRows {
+		return time.Time{}, errors.NotFound("user not found")
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return purgeAfter, nil
+}
+
+// CancelDeletion restores a soft-deleted account that is still inside its grace
+// period, reporting whether a row was actually restored.
+//
+// false means the purger already won the race (or there was nothing pending). The
+// purge_after > NOW() predicate is the point: once the deadline passes the row
+// belongs to the purger, and resurrecting it would hand back an account whose data
+// is about to be, or has just been, anonymised.
+func (r *Repository) CancelDeletion(ctx context.Context, id uuid.UUID) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE users SET deleted_at = NULL, purge_after = NULL
+		WHERE id = $1 AND deleted_at IS NOT NULL AND purge_after > NOW()
+	`, id)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// DeleteRefreshTokens removes every refresh token for the user, ending all their
+// sessions. Called on deletion so an already-issued token cannot keep a
+// pending-deletion account alive.
+func (r *Repository) DeleteRefreshTokens(ctx context.Context, id uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, id)
+	return err
 }
 
 // --- Avatar History ---

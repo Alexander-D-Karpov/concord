@@ -3,12 +3,16 @@ package users
 import (
 	"context"
 	"fmt"
+	"time"
 
 	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
+	"github.com/Alexander-D-Karpov/concord/internal/audit"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
 	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
 	"github.com/Alexander-D-Karpov/concord/internal/events"
 	"github.com/google/uuid"
+	"go.uber.org/zap"
+	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -21,6 +25,55 @@ type Service struct {
 	presence    *PresenceManager
 	storagePath string
 	storageURL  string
+	audit       AuditLogger
+}
+
+// AuditLogger is the narrow sink this package needs for account-lifecycle events.
+// Declaring it here rather than importing a concrete type keeps it optional and
+// keeps this package ignorant of how the record is stored. *audit.Logger satisfies it.
+type AuditLogger interface {
+	Log(ctx context.Context, e audit.Event) error
+}
+
+// The production implementation. Asserted here so a change to either side breaks
+// this package's build rather than the composition root's.
+var _ AuditLogger = (*audit.Logger)(nil)
+
+// SetAuditLogger installs the audit sink for account deletion and cancellation.
+//
+// Not optional in a real deployment: "who asked to delete this account, and when"
+// is the only record that survives the purge, since the purge itself removes the
+// account. Until it is called, deletion still works and leaves no trail.
+func (s *Service) SetAuditLogger(l AuditLogger) { s.audit = l }
+
+// AuditAccountDeleteRequested and friends name the account-lifecycle audit actions.
+// They are constants so the purger, the deletion RPC and the login-cancel path
+// cannot drift on a string literal.
+const (
+	// AuditAccountDeleteRequested records a user asking to delete their own account.
+	AuditAccountDeleteRequested = "user.delete_requested"
+	// AuditAccountDeleteCancelled records a login inside the grace period undoing it.
+	AuditAccountDeleteCancelled = "user.delete_cancelled"
+	// AuditAccountPurged records the purger anonymising an account for good.
+	AuditAccountPurged = "user.purged"
+)
+
+// writeAudit records an account-lifecycle event, tolerating an unwired sink and
+// never failing the operation it describes: losing the trail is bad, rolling back a
+// deletion the user asked for because the trail could not be written is worse.
+func (s *Service) writeAudit(ctx context.Context, userID uuid.UUID, action string) {
+	if s.audit == nil {
+		return
+	}
+	if err := s.audit.Log(ctx, audit.Event{
+		UserID:       userID.String(),
+		Action:       action,
+		ResourceID:   userID.String(),
+		ResourceType: "user",
+	}); err != nil && s.hub != nil {
+		s.hub.Logger().Warn("failed to write account audit event",
+			zap.String("user_id", userID.String()), zap.String("action", action), zap.Error(err))
+	}
 }
 
 // NewService constructs a Service from its repository, event hub, presence
@@ -413,6 +466,66 @@ func (s *Service) UpdateStatus(ctx context.Context, status string) (*User, error
 	}
 
 	return user, nil
+}
+
+// DeleteAccount schedules the caller's own account for deletion and returns the
+// instant after which it stops being recoverable.
+//
+// Deletion is reversible by design. deleted_at is stamped now, so the account
+// disappears immediately from every read path in the system for free -- no new
+// filter anywhere -- while purge_after, GracePeriod later, is the irreversibility
+// line. Logging in before that deadline cancels the whole thing, which is why there
+// is no CancelDeletion RPC and no new public method on the auth interceptor.
+//
+// Order matters. The password is re-verified first: an unauthenticated-in-practice
+// delete (a borrowed unlocked laptop, a stolen access token) is the exact attack
+// this guards against, and a stolen token alone must not be enough. OAuth-only
+// accounts have no password to check and skip it -- their provider session is the
+// re-auth. Sessions are then killed and the live stream client dropped, so the
+// caller's own tokens stop working immediately rather than at their TTL.
+func (s *Service) DeleteAccount(ctx context.Context, password string) (time.Time, error) {
+	userID := interceptor.GetUserID(ctx)
+	if userID == "" {
+		return time.Time{}, errors.Unauthorized("user not authenticated")
+	}
+	id, err := uuid.Parse(userID)
+	if err != nil {
+		return time.Time{}, errors.BadRequest("invalid user id")
+	}
+
+	user, err := s.repo.GetByID(ctx, id)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	if user.PasswordHash != nil && *user.PasswordHash != "" {
+		if bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(password)) != nil {
+			return time.Time{}, errors.Unauthorized("invalid credentials")
+		}
+	}
+
+	purgeAfter, err := s.repo.MarkDeleted(ctx, id, GracePeriod)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	// The handle is captured from the pre-delete read above, because
+	// InvalidateCache cannot look it up any more: its GetByID now filters the row
+	// out. See InvalidateCacheFor.
+	_ = s.repo.InvalidateCacheFor(ctx, id, user.Handle)
+
+	// Best-effort teardown. Neither failure is worth undoing a deletion the user
+	// asked for and the database has already committed.
+	if err := s.repo.DeleteRefreshTokens(ctx, id); err != nil && s.hub != nil {
+		s.hub.Logger().Warn("failed to revoke refresh tokens on account deletion",
+			zap.String("user_id", userID), zap.Error(err))
+	}
+	if s.hub != nil {
+		s.hub.RemoveClient(userID)
+	}
+
+	s.writeAudit(ctx, id, AuditAccountDeleteRequested)
+	return purgeAfter, nil
 }
 
 // getFriendsList returns the IDs of the user's friends, resolving each

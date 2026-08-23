@@ -144,6 +144,10 @@ message TimeoutMemberRequest {
 message VoiceMuteMemberRequest {
   string guild_id = 1;
   string user_id = 2;
+  string reason = 3;
+  // 0 = permanent, mirroring BanMemberRequest. A voice mute could not be
+  // time-boxed at all before 034, which made it harsher than a ban.
+  int64 duration_seconds = 4;
 }
 message VoiceUnmuteMemberRequest {
   string guild_id = 1;

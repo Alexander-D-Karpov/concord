@@ -19,12 +19,29 @@ type Ban struct {
 	CreatedAt time.Time
 }
 
-// Mute is a guild-wide voice mute, keyed by (guild, user). It has no expiry: a
-// voice mute is lifted explicitly.
+// Mute is a guild-wide voice mute, keyed by (guild, user). ExpiresAt is nil for a
+// permanent mute, which is what every row created before 034 is. Reason is nil when
+// none was recorded.
+//
+// This is a VOICE mute and nothing else. It does not silence chat.
+//
+// The decision, spelled out because it is the kind of thing that gets "fixed" by a
+// later reader: a voice mute and a chat silence are different moderation actions
+// with different permissions, granted for different reasons. This one is produced
+// by VoiceMuteMember under MUTE_MEMBERS and means "you may be in the call but not
+// speak in it" -- the standard meaning of a server mute, and the reason the table is
+// named guild_voice_mutes rather than guild_mutes. Silencing a member's text is
+// guild_members.timeout_until, produced by TimeoutMember under MODERATE_MEMBERS,
+// and that is what chat/service.go enforces (see requireNotTimedOut). Making a
+// voice mute also silence chat would hand every MUTE_MEMBERS holder a chat
+// moderation power the permission was never granted for, and would leave no way to
+// express "stop talking in voice, keep typing" at all.
 type Mute struct {
 	GuildID   uuid.UUID
 	UserID    uuid.UUID
 	MutedBy   uuid.UUID
+	Reason    *string
+	ExpiresAt *time.Time
 	CreatedAt time.Time
 }
 
@@ -94,16 +111,47 @@ func (r *Repository) ListBans(ctx context.Context, guildID uuid.UUID) ([]Ban, er
 	return bans, rows.Err()
 }
 
-// AddMute records (or refreshes) a voice mute of userID in guildID by mutedBy.
-func (r *Repository) AddMute(ctx context.Context, guildID, userID, mutedBy uuid.UUID) error {
+// AddMute records (or refreshes) a voice mute of userID in guildID by mutedBy. A
+// nil expiresAt means a permanent mute, matching AddBan.
+//
+// The upsert overwrites expires_at and reason rather than leaving them alone:
+// re-muting an already-muted user must be able to shorten, extend, or make
+// permanent an existing mute. Preserving the old expiry would make "mute for an
+// hour" silently a no-op against a still-running permanent mute.
+func (r *Repository) AddMute(ctx context.Context, guildID, userID, mutedBy uuid.UUID, expiresAt *time.Time, reason *string) error {
 	_, err := r.pool.Exec(ctx, `
-		INSERT INTO guild_voice_mutes (guild_id, user_id, muted_by)
-		VALUES ($1, $2, $3)
+		INSERT INTO guild_voice_mutes (guild_id, user_id, muted_by, expires_at, reason)
+		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (guild_id, user_id) DO UPDATE SET
 			muted_by = EXCLUDED.muted_by,
+			expires_at = EXCLUDED.expires_at,
+			reason = EXCLUDED.reason,
 			created_at = NOW()
-	`, guildID, userID, mutedBy)
+	`, guildID, userID, mutedBy, expiresAt, reason)
 	return err
+}
+
+// IsVoiceMuted reports whether userID has an active (non-expired) guild voice mute
+// in guildID.
+//
+// "Moderation voice mute", to be explicit: this is unrelated to push.MuteChecker's
+// IsMuted, which is a notification preference ("do not ping me from this channel")
+// chosen by the muted user themselves. The two names never collide at a call site
+// because this one is a method on guilds.Repository, but they must never be
+// conflated either.
+//
+// Expired rows are filtered here rather than deleted, exactly as IsBanned does, so
+// a lapsed mute stays visible to moderators as history without still biting.
+func (r *Repository) IsVoiceMuted(ctx context.Context, guildID, userID uuid.UUID) (bool, error) {
+	var muted bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM guild_voice_mutes
+			WHERE guild_id = $1 AND user_id = $2
+			  AND (expires_at IS NULL OR expires_at > NOW())
+		)
+	`, guildID, userID).Scan(&muted)
+	return muted, err
 }
 
 // RemoveMute lifts any voice mute of userID in guildID, reporting whether a row
@@ -117,12 +165,16 @@ func (r *Repository) RemoveMute(ctx context.Context, guildID, userID uuid.UUID) 
 	return tag.RowsAffected() > 0, nil
 }
 
-// ListMutes returns the voice mutes in guildID, newest first.
+// ListMutes returns the active (non-expired) voice mutes in guildID, newest first.
+//
+// Expired rows are filtered out to match ListBans: a moderator asking "who is
+// muted" wants the answer to agree with what IsVoiceMuted enforces, not a list
+// padded with mutes that stopped applying hours ago.
 func (r *Repository) ListMutes(ctx context.Context, guildID uuid.UUID) ([]Mute, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT guild_id, user_id, muted_by, created_at
+		SELECT guild_id, user_id, muted_by, reason, expires_at, created_at
 		FROM guild_voice_mutes
-		WHERE guild_id = $1
+		WHERE guild_id = $1 AND (expires_at IS NULL OR expires_at > NOW())
 		ORDER BY created_at DESC
 	`, guildID)
 	if err != nil {
@@ -133,7 +185,7 @@ func (r *Repository) ListMutes(ctx context.Context, guildID uuid.UUID) ([]Mute, 
 	var mutes []Mute
 	for rows.Next() {
 		var m Mute
-		if err := rows.Scan(&m.GuildID, &m.UserID, &m.MutedBy, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.GuildID, &m.UserID, &m.MutedBy, &m.Reason, &m.ExpiresAt, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		mutes = append(mutes, m)

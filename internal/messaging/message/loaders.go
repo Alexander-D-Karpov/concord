@@ -64,11 +64,26 @@ func (c *Core) GetAttachmentsBatch(ctx context.Context, ids []int64) (map[int64]
 // GetMentionsBatch loads mentioned user IDs for many messages at once, returned
 // keyed by message ID. An empty ids slice yields an empty (non-nil) map without
 // querying.
+//
+// The `user_id IS NOT NULL` filter is mandatory, not defensive. Migration 036
+// made message_mentions.user_id nullable so one row can describe a role,
+// @everyone or @here; user_id is NULL on those rows, and this scan targets a
+// non-pointer uuid.UUID and returns the scan error. Without the filter, the
+// first broad mention posted in a room makes every subsequent ListMessages and
+// GetMessage in that room fail.
+//
+// Keeping the filter also keeps the contract of the value: Message.Mentions
+// means exactly "users this message mentioned". Role and broad mentions are
+// surfaced separately (see internal/push and internal/messaging/mentions), not
+// folded into this list, because they resolve to recipients at notify time and a
+// stored expansion would go stale as role membership changes. dm_message_mentions
+// never holds a NULL user_id, so the DM surface is unaffected either way.
 func (c *Core) GetMentionsBatch(ctx context.Context, ids []int64) (map[int64][]uuid.UUID, error) {
 	if len(ids) == 0 {
 		return map[int64][]uuid.UUID{}, nil
 	}
-	q := fmt.Sprintf(`SELECT message_id, user_id FROM %s WHERE message_id = ANY($1)`, c.spec.Mentions)
+	q := fmt.Sprintf(`SELECT message_id, user_id FROM %s
+	                  WHERE message_id = ANY($1) AND user_id IS NOT NULL`, c.spec.Mentions)
 	rows, err := c.pool.Query(ctx, q, ids)
 	if err != nil {
 		return nil, err
