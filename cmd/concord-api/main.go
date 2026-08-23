@@ -19,11 +19,13 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/features"
 	"github.com/Alexander-D-Karpov/concord/internal/features/gifprovider"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/editing"
+	"github.com/Alexander-D-Karpov/concord/internal/messaging/emoji"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/linkpreview"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/mentions"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/polls"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/readtracking"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/slowmode"
+	"github.com/Alexander-D-Karpov/concord/internal/messaging/stickers"
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/typing"
 	"github.com/Alexander-D-Karpov/concord/internal/security"
 	"github.com/Alexander-D-Karpov/concord/internal/swagger"
@@ -322,7 +324,9 @@ func run() error {
 	featuresRepo := features.NewRepository(database.Pool)
 	gifProvider := gifprovider.NewTenorProvider(os.Getenv("GIF_API_KEY"))
 	featuresService := features.NewService(featuresRepo, eventsHub, snowflakeGen, logger, gifProvider)
-	go featuresService.RunScheduler(ctx)
+	featuresService.SetPermissionChecker(permsService)
+	featuresService.SetMentionParser(mentionParser)
+	featuresService.SetBlobStore(storageService)
 
 	pollsRepo := polls.NewRepository(database.Pool)
 	pollsService := polls.NewService(pollsRepo, featuresRepo, eventsHub, snowflakeGen, aside, database.Pool, logger)
@@ -336,7 +340,12 @@ func run() error {
 	go users.NewPurger(database.Pool, logger, cfg.Storage.Path, cfg.Storage.URL).
 		RunPurger(ctx, time.Hour)
 
+	stickersService := stickers.NewService(stickers.NewRepository(database.Pool), storageService, permsService, logger)
+	emojiService := emoji.NewService(emoji.NewRepository(database.Pool), storageService, permsService, logger)
+
 	featuresAggregator := features.NewAggregator(featuresService, pollsService, slowmodeSvc)
+	featuresAggregator.SetStickers(stickers.NewHandler(stickersService))
+	featuresAggregator.SetEmoji(emoji.NewHandler(emojiService))
 
 	friendsRepo := friends.NewRepository(database.Pool)
 	if cacheClient != nil {
@@ -365,6 +374,14 @@ func run() error {
 	dmHandler.SetReadTrackingService(readTrackingSvc)
 	dmHandler.SetTypingService(typingSvc)
 	dmService.SetBlocks(blocksService)
+
+	// A due scheduled message is delivered through the same send path as a live
+	// one, so it re-resolves permissions at delivery time. The adapter lives here
+	// because features cannot import chat -- chat -> push -> features already
+	// exists. The scheduler starts only once the sender is installed: a delivery
+	// racing the setter would silently take the degraded path.
+	featuresService.SetScheduledSender(newScheduledSender(chatService))
+	go featuresService.RunScheduler(ctx)
 
 	if cfg.Push.Enabled {
 		senders := buildPushSenders(ctx, cfg.Push, logger)

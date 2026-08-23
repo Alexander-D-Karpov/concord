@@ -155,6 +155,28 @@ type SendMessageParams struct {
 	MediaGroupID       *string
 	ReplyQuotedContent *string
 	ReplyMentionAuthor bool
+
+	// The three fields below exist so a due scheduled message can be delivered
+	// through this exact path rather than a stripped-down insert. They are unset
+	// for a live send.
+
+	// ActorID overrides the ambient authenticated identity. The scheduler has no
+	// interceptor context, and forging one was rejected: it hides the privileged
+	// path and would leave every other context-derived value silently wrong.
+	ActorID uuid.UUID
+
+	// BypassSlowMode skips the cooldown. A scheduled message has already waited;
+	// enforcing the cooldown would either drop it or, if rescheduled by the
+	// interval, loop forever.
+	BypassSlowMode bool
+
+	// PresetID reuses the snowflake reserved at scheduling time. Reusing it is
+	// what makes a retry after a crash between insert and mark-sent idempotent
+	// rather than a duplicate post.
+	PresetID int64
+
+	// StickerID attaches a sticker instead of, or alongside, text.
+	StickerID *uuid.UUID
 }
 
 const (
@@ -227,6 +249,9 @@ func (s *Service) isMember(ctx context.Context, roomID, userID uuid.UUID) (bool,
 // guarantee delivery.
 func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*Message, error) {
 	userID := interceptor.GetUserID(ctx)
+	if params.ActorID != uuid.Nil {
+		userID = params.ActorID.String()
+	}
 	if userID == "" {
 		return nil, errors.Unauthorized("user not authenticated")
 	}
@@ -279,7 +304,7 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 		params.Content = censorWords(params.Content, settings.WordFilters)
 	}
 
-	if s.slowmode != nil {
+	if s.slowmode != nil && !params.BypassSlowMode {
 		if remaining, err := s.slowmode.CheckAndStamp(ctx, roomUUID, authorUUID, authorPerms); err != nil {
 			return nil, errors.Internal("slowmode check failed", err)
 		} else if remaining > 0 {
@@ -301,6 +326,12 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 		MediaGroupID:        params.MediaGroupID,
 		ReplyQuotedContent:  params.ReplyQuotedContent,
 		ReplyMentionAuthor:  params.ReplyMentionAuthor,
+	}
+	// Reuse the snowflake reserved at scheduling time, so a retry after a crash
+	// between insert and mark-sent is idempotent. Create only generates an id
+	// when this is zero.
+	if params.PresetID != 0 {
+		msg.ID = params.PresetID
 	}
 
 	if err := s.repo.Create(ctx, msg); err != nil {

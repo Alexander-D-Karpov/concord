@@ -5,6 +5,9 @@ import (
 
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/channels"
+	"github.com/Alexander-D-Karpov/concord/internal/chat"
+	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
+	"github.com/Alexander-D-Karpov/concord/internal/features"
 	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/Alexander-D-Karpov/concord/internal/perms"
@@ -210,3 +213,63 @@ const (
 	linkPreviewWorkers   = 4
 	linkPreviewQueueSize = 256
 )
+
+// scheduledSender delivers a due scheduled message through the live send path.
+//
+// It lives in the composition root because internal/features cannot import
+// internal/chat: internal/push imports features (for notification overrides) and
+// chat imports push, so a features to chat edge would close a cycle. This is the
+// same reason guildGateway exists.
+//
+// Delivering through the real path is the whole point. The scheduler used to
+// insert the row itself with no permission check at all, so a message scheduled
+// while the author could post still landed after their access was revoked -- or
+// after they were removed from the guild entirely.
+type scheduledSender struct {
+	chat *chat.Service
+}
+
+// newScheduledSender builds the adapter satisfying features.ScheduledSender.
+func newScheduledSender(chatService *chat.Service) *scheduledSender {
+	return &scheduledSender{chat: chatService}
+}
+
+// SendScheduledRoomMessage re-enters chat.SendMessage with the scheduling author
+// as the actor and the reserved snowflake as the message id.
+//
+// Slow mode is bypassed deliberately: a scheduled message has already waited, and
+// enforcing the cooldown would either drop it or, if it were rescheduled by the
+// interval, loop forever.
+func (s *scheduledSender) SendScheduledRoomMessage(ctx context.Context, m features.ScheduledSend) error {
+	attachments := make([]chat.Attachment, 0, len(m.Attachments))
+	for _, a := range m.Attachments {
+		attachments = append(attachments, chat.Attachment{
+			URL: a.URL, Filename: a.Filename, ContentType: a.ContentType,
+			Size: a.Size, Width: a.Width, Height: a.Height,
+		})
+	}
+
+	_, err := s.chat.SendMessage(ctx, chat.SendMessageParams{
+		RoomID:         m.RoomID.String(),
+		Content:        m.Content,
+		ReplyToID:      m.ReplyToID,
+		MentionIDs:     m.MentionIDs,
+		Attachments:    attachments,
+		ActorID:        m.ActorID,
+		PresetID:       m.MessageID,
+		BypassSlowMode: true,
+		StickerID:      m.StickerID,
+	})
+	return err
+}
+
+// SendScheduledDirectMessage delivers a scheduled DM.
+//
+// Not yet implemented: dm.Service.SendMessage is positional and carries no actor
+// or preset-id parameter, so it cannot express "send as this user with this
+// reserved snowflake" without the same refactor chat just received. Returning a
+// non-retryable error is the honest behaviour -- the alternative is an insert
+// that skips the authorization this adapter exists to enforce.
+func (s *scheduledSender) SendScheduledDirectMessage(_ context.Context, _ features.ScheduledSend) error {
+	return errors.BadRequest("scheduled direct messages are not supported yet")
+}
