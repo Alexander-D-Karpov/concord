@@ -380,7 +380,7 @@ func run() error {
 	// because features cannot import chat -- chat -> push -> features already
 	// exists. The scheduler starts only once the sender is installed: a delivery
 	// racing the setter would silently take the degraded path.
-	featuresService.SetScheduledSender(newScheduledSender(chatService))
+	featuresService.SetScheduledSender(newScheduledSender(chatService, dmService))
 	go featuresService.RunScheduler(ctx)
 
 	if cfg.Push.Enabled {

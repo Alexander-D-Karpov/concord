@@ -157,7 +157,7 @@ func (h *Handler) SendDM(ctx context.Context, req *dmv1.SendDMRequest) (*dmv1.Se
 		})
 	}
 
-	msg, err := h.service.SendMessage(ctx, req.ChannelId, req.Content, req.ReplyToId, attachments, nil)
+	msg, err := h.service.SendMessage(ctx, SendParams{ChannelID: req.ChannelId, Content: req.Content, ReplyToID: req.ReplyToId, Attachments: attachments})
 	if err != nil {
 		return nil, errors.ToGRPCError(err)
 	}

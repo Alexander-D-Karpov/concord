@@ -2,11 +2,12 @@ package main
 
 import (
 	"context"
+	"strconv"
 
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/channels"
 	"github.com/Alexander-D-Karpov/concord/internal/chat"
-	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
+	"github.com/Alexander-D-Karpov/concord/internal/dm"
 	"github.com/Alexander-D-Karpov/concord/internal/features"
 	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/permissions"
@@ -227,11 +228,12 @@ const (
 // after they were removed from the guild entirely.
 type scheduledSender struct {
 	chat *chat.Service
+	dm   *dm.Service
 }
 
 // newScheduledSender builds the adapter satisfying features.ScheduledSender.
-func newScheduledSender(chatService *chat.Service) *scheduledSender {
-	return &scheduledSender{chat: chatService}
+func newScheduledSender(chatService *chat.Service, dmService *dm.Service) *scheduledSender {
+	return &scheduledSender{chat: chatService, dm: dmService}
 }
 
 // SendScheduledRoomMessage re-enters chat.SendMessage with the scheduling author
@@ -263,13 +265,39 @@ func (s *scheduledSender) SendScheduledRoomMessage(ctx context.Context, m featur
 	return err
 }
 
-// SendScheduledDirectMessage delivers a scheduled DM.
+// SendScheduledDirectMessage delivers a scheduled DM through the live DM send
+// path, so participation and blocking are re-checked at delivery time.
 //
-// Not yet implemented: dm.Service.SendMessage is positional and carries no actor
-// or preset-id parameter, so it cannot express "send as this user with this
-// reserved snowflake" without the same refactor chat just received. Returning a
-// non-retryable error is the honest behaviour -- the alternative is an insert
-// that skips the authorization this adapter exists to enforce.
-func (s *scheduledSender) SendScheduledDirectMessage(_ context.Context, _ features.ScheduledSend) error {
-	return errors.BadRequest("scheduled direct messages are not supported yet")
+// That re-check is the point: between scheduling and delivery the author may have
+// been blocked by the recipient, and an insert that skipped this would deliver a
+// message the recipient has explicitly refused.
+func (s *scheduledSender) SendScheduledDirectMessage(ctx context.Context, m features.ScheduledSend) error {
+	attachments := make([]dm.DMAttachment, 0, len(m.Attachments))
+	for _, a := range m.Attachments {
+		attachments = append(attachments, dm.DMAttachment{
+			URL: a.URL, Filename: a.Filename, ContentType: a.ContentType,
+			Size: a.Size, Width: a.Width, Height: a.Height,
+		})
+	}
+
+	mentionIDs := make([]string, 0, len(m.MentionIDs))
+	for _, id := range m.MentionIDs {
+		mentionIDs = append(mentionIDs, id.String())
+	}
+
+	var replyTo string
+	if m.ReplyToID != nil {
+		replyTo = strconv.FormatInt(*m.ReplyToID, 10)
+	}
+
+	_, err := s.dm.SendMessage(ctx, dm.SendParams{
+		ChannelID:      m.ChannelID.String(),
+		Content:        m.Content,
+		ReplyToID:      replyTo,
+		Attachments:    attachments,
+		MentionUserIDs: mentionIDs,
+		ActorID:        m.ActorID,
+		PresetID:       m.MessageID,
+	})
+	return err
 }

@@ -95,12 +95,12 @@ func TestBlockedUserCannotOpenOrUseDM(t *testing.T) {
 	})
 
 	t.Run("blocked party cannot send on the existing channel", func(t *testing.T) {
-		_, err := svc.SendMessage(authed(bob), channelID.String(), "hello?", "", nil, nil)
+		_, err := svc.SendMessage(authed(bob), dm.SendParams{ChannelID: channelID.String(), Content: "hello?"})
 		require.Error(t, err)
 	})
 
 	t.Run("blocker cannot send either", func(t *testing.T) {
-		_, err := svc.SendMessage(authed(alice), channelID.String(), "go away", "", nil, nil)
+		_, err := svc.SendMessage(authed(alice), dm.SendParams{ChannelID: channelID.String(), Content: "go away"})
 		require.Error(t, err)
 	})
 
@@ -108,7 +108,7 @@ func TestBlockedUserCannotOpenOrUseDM(t *testing.T) {
 		carol := seedUser(t, pool, "carol-blocks")
 		ch, err := svc.GetOrCreateDM(authed(bob), carol.String())
 		require.NoError(t, err)
-		_, err = svc.SendMessage(authed(bob), ch.ID.String(), "hi", "", nil, nil)
+		_, err = svc.SendMessage(authed(bob), dm.SendParams{ChannelID: ch.ID.String(), Content: "hi"})
 		require.NoError(t, err)
 	})
 }

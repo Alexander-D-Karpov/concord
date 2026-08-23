@@ -262,7 +262,39 @@ func (s *Service) GetChannel(ctx context.Context, channelID string) (*DMChannel,
 // a participant (Forbidden otherwise), and returns the parsed channel and user
 // UUIDs for reuse.
 func (s *Service) checkParticipant(ctx context.Context, channelID string) (uuid.UUID, uuid.UUID, error) {
+	return s.checkParticipantAs(ctx, channelID, uuid.Nil)
+}
+
+// SendParams is the input to SendMessage.
+//
+// It replaced a positional signature so the scheduled-message path can express
+// "send as this user, with this reserved id" without a second insert path that
+// would skip the participation and block checks.
+type SendParams struct {
+	ChannelID      string
+	Content        string
+	ReplyToID      string
+	Attachments    []DMAttachment
+	MentionUserIDs []string
+
+	// ActorID overrides the ambient authenticated identity. Unset for a live send.
+	ActorID uuid.UUID
+	// PresetID reuses a snowflake reserved at scheduling time, so a retry after a
+	// crash between insert and mark-sent is idempotent. Unset for a live send.
+	PresetID int64
+}
+
+// checkParticipantAs is checkParticipant with an explicit actor.
+//
+// actor overrides the ambient authenticated identity, for the scheduled-message
+// path which runs on a background worker with no interceptor context.
+// Participation is still verified against that actor: delivering as a user who
+// has since left the conversation is exactly what this check exists to prevent.
+func (s *Service) checkParticipantAs(ctx context.Context, channelID string, actor uuid.UUID) (uuid.UUID, uuid.UUID, error) {
 	userID := interceptor.GetUserID(ctx)
+	if actor != uuid.Nil {
+		userID = actor.String()
+	}
 	if userID == "" {
 		return uuid.Nil, uuid.Nil, errors.Unauthorized("user not authenticated")
 	}
@@ -336,8 +368,11 @@ func (s *Service) checkNotBlocked(ctx context.Context, channelUUID, userUUID uui
 // history stays readable -- retroactively hiding it would destroy reply and thread
 // context for both sides, and collapsing a blocked author's messages is a client
 // decision made from the block set, not a server one made per message.
-func (s *Service) SendMessage(ctx context.Context, channelID, content string, replyToID string, attachments []DMAttachment, mentionUserIDs []string) (*DMMessage, error) {
-	channelUUID, userUUID, err := s.checkParticipant(ctx, channelID)
+func (s *Service) SendMessage(ctx context.Context, p SendParams) (*DMMessage, error) {
+	channelID, content, replyToID := p.ChannelID, p.Content, p.ReplyToID
+	attachments, mentionUserIDs := p.Attachments, p.MentionUserIDs
+
+	channelUUID, userUUID, err := s.checkParticipantAs(ctx, channelID, p.ActorID)
 	if err != nil {
 		return nil, err
 	}
@@ -378,6 +413,10 @@ func (s *Service) SendMessage(ctx context.Context, channelID, content string, re
 		}
 	} else {
 		msg.Mentions = hints
+	}
+
+	if p.PresetID != 0 {
+		msg.ID = p.PresetID
 	}
 
 	if err := s.msgRepo.Create(ctx, msg); err != nil {
