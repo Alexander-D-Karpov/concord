@@ -8,6 +8,7 @@ import (
 
 	adminv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/admin/v1"
 	authv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/auth/v1"
+	automodv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/automod/v1"
 	calendarv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/calendar/v1"
 	callv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/call/v1"
 	channelsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/channels/v1"
@@ -80,6 +81,7 @@ func (g *Gateway) Init(ctx context.Context) error {
 	handlers := []func(context.Context, *runtime.ServeMux, string, []grpc.DialOption) error{
 		adminv1.RegisterAdminServiceHandlerFromEndpoint,
 		authv1.RegisterAuthServiceHandlerFromEndpoint,
+		automodv1.RegisterAutoModServiceHandlerFromEndpoint,
 		usersv1.RegisterUsersServiceHandlerFromEndpoint,
 		guildsv1.RegisterGuildsServiceHandlerFromEndpoint,
 		channelsv1.RegisterChannelsServiceHandlerFromEndpoint,

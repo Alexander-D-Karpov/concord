@@ -89,12 +89,25 @@ func NewService(repo *Repository, hub *events.Hub, presence *PresenceManager, st
 }
 
 // NormalizeStatusPreference collapses a raw status string to a valid preference:
-// StatusDND, StatusOffline (also for "invisible"), or StatusOnline as the default.
+// StatusDND, StatusInvisible, StatusOffline, or StatusOnline as the default.
+//
+// It no longer folds "invisible" into "offline". That fold is what made invisible
+// mode fake -- the value was destroyed at the boundary, so nothing downstream
+// could ever tell the two apart, and an "invisible" user was simply an offline
+// one. Invisible now survives normalisation and is collapsed later, by
+// EffectiveStatus, which is the only place that collapse is safe because it is
+// the only place that knows it is producing a value for somebody else.
+//
+// Unknown input becomes StatusOnline rather than an error: this is called on
+// values already in the database as well as on client input, and a strict version
+// would turn one bad row into a permanently unreadable profile.
 func NormalizeStatusPreference(status string) string {
 	switch status {
 	case StatusDND:
 		return StatusDND
-	case StatusOffline, "invisible":
+	case StatusInvisible:
+		return StatusInvisible
+	case StatusOffline:
 		return StatusOffline
 	default:
 		return StatusOnline
@@ -102,13 +115,19 @@ func NormalizeStatusPreference(status string) string {
 }
 
 // EffectiveStatus combines a user's chosen preference with their live presence to
-// produce the status others should see: an offline preference always shows
-// offline, DND shows dnd unless actually offline, and otherwise the raw presence
-// (online/away) is surfaced, defaulting to offline.
+// produce the status others should see: offline and invisible preferences always
+// show offline, DND shows dnd unless actually offline, and otherwise the raw
+// presence (online/idle/away) is surfaced, defaulting to offline.
+//
+// This function is the single chokepoint for invisibility. Every path that shows
+// one user's status to another must route through it; a path that returns
+// users.status raw is a leak by construction, which is why the column is written
+// as an already-safe value (see Repository.UpdateStatus) rather than relying on
+// every caller to remember.
 func EffectiveStatus(statusPreference string, presence string) string {
 	statusPreference = NormalizeStatusPreference(statusPreference)
 
-	if statusPreference == StatusOffline {
+	if statusPreference == StatusOffline || statusPreference == StatusInvisible {
 		return StatusOffline
 	}
 
@@ -122,11 +141,41 @@ func EffectiveStatus(statusPreference string, presence string) string {
 	switch presence {
 	case StatusAway:
 		return StatusAway
+	case StatusIdle:
+		return StatusIdle
 	case StatusOnline:
 		return StatusOnline
 	default:
 		return StatusOffline
 	}
+}
+
+// storedPreference reassembles a user's status preference from the two columns it
+// is split across, returning StatusInvisible when the invisible flag is set.
+//
+// The split is deliberate (see migration 041): users.status holds a value that is
+// safe for a naive raw reader to render, and the invisible bit lives beside it.
+// This is the inverse operation, and the only one in this package.
+func storedPreference(user *User) string {
+	if user == nil {
+		return StatusOffline
+	}
+	if user.Invisible {
+		return StatusInvisible
+	}
+	return NormalizeStatusPreference(user.Status)
+}
+
+// splitStatusPreference maps a status preference onto the (column value,
+// invisible flag) pair actually stored. Invisible is written as an offline status
+// plus the flag so that the several packages selecting users.status without going
+// through EffectiveStatus render "offline" -- the correct answer -- instead of
+// publishing the literal token "invisible" to an entire guild.
+func splitStatusPreference(preference string) (string, bool) {
+	if preference == StatusInvisible {
+		return StatusOffline, true
+	}
+	return preference, false
 }
 
 // currentPresence returns the user's live presence from the manager, or
@@ -145,21 +194,27 @@ func (s *Service) decorateSelfUserStatus(user *User) {
 		return
 	}
 
-	storedPreference := NormalizeStatusPreference(user.Status)
-	user.StatusPreference = storedPreference
-	user.Status = EffectiveStatus(storedPreference, s.currentPresence(user.ID))
+	preference := storedPreference(user)
+	user.StatusPreference = preference
+	user.Status = EffectiveStatus(preference, s.currentPresence(user.ID))
 }
 
 // decoratePublicUserStatus fills in a user shown to others: it sets Status to the
 // effective status and clears StatusPreference so the raw preference is not leaked.
+//
+// It also clears the Invisible flag. Nothing currently serialises that field, but
+// it is now the one bit on the struct that distinguishes an invisible user from an
+// offline one, and a struct handed to another user's response should not carry it
+// at all -- the next person to add a field to the proto mapping should find
+// nothing to leak.
 func (s *Service) decoratePublicUserStatus(user *User) {
 	if user == nil {
 		return
 	}
 
-	storedPreference := NormalizeStatusPreference(user.Status)
-	user.Status = EffectiveStatus(storedPreference, s.currentPresence(user.ID))
+	user.Status = EffectiveStatus(storedPreference(user), s.currentPresence(user.ID))
 	user.StatusPreference = ""
+	user.Invisible = false
 }
 
 // decoratePublicUsersStatus applies decoratePublicUserStatus to each user in the slice.
@@ -258,34 +313,47 @@ func (s *Service) UpdateProfile(ctx context.Context, displayName, avatarURL, bio
 	}
 
 	s.decorateSelfUserStatus(user)
-
-	if s.hub != nil {
-		friends, err := s.getFriendsList(ctx, id)
-		if err == nil {
-			publicUser := *user
-			s.decoratePublicUserStatus(&publicUser)
-
-			profileEvent := &streamv1.ServerEvent{
-				EventId:   uuid.New().String(),
-				CreatedAt: timestamppb.Now(),
-				Payload: &streamv1.ServerEvent_ProfileUpdated{
-					ProfileUpdated: &streamv1.ProfileUpdated{
-						UserId:      userID,
-						DisplayName: publicUser.DisplayName,
-						AvatarUrl:   publicUser.AvatarURL,
-						Status:      publicUser.Status,
-						Bio:         publicUser.Bio,
-					},
-				},
-			}
-
-			for _, friendID := range friends {
-				s.hub.BroadcastToUser(friendID.String(), profileEvent)
-			}
-		}
-	}
+	s.broadcastProfileUpdated(ctx, id, user)
 
 	return user, nil
+}
+
+// broadcastProfileUpdated announces a profile change to the user's friends.
+//
+// The payload is built from a *copy* run through decoratePublicUserStatus, never
+// from the self-decorated struct the caller is about to return. The self view
+// carries StatusPreference and the invisible flag; the difference between the two
+// decorations is the whole reason an invisible user's profile edit does not out
+// them to every friend on their list.
+func (s *Service) broadcastProfileUpdated(ctx context.Context, id uuid.UUID, user *User) {
+	if s.hub == nil || user == nil {
+		return
+	}
+	friends, err := s.getFriendsList(ctx, id)
+	if err != nil {
+		return
+	}
+
+	publicUser := *user
+	s.decoratePublicUserStatus(&publicUser)
+
+	profileEvent := &streamv1.ServerEvent{
+		EventId:   uuid.New().String(),
+		CreatedAt: timestamppb.Now(),
+		Payload: &streamv1.ServerEvent_ProfileUpdated{
+			ProfileUpdated: &streamv1.ProfileUpdated{
+				UserId:      id.String(),
+				DisplayName: publicUser.DisplayName,
+				AvatarUrl:   publicUser.AvatarURL,
+				Status:      publicUser.Status,
+				Bio:         publicUser.Bio,
+			},
+		},
+	}
+
+	for _, friendID := range friends {
+		s.hub.BroadcastToUser(friendID.String(), profileEvent)
+	}
 }
 
 // UploadAvatar processes the image, writes the avatar files, records a history
@@ -350,31 +418,7 @@ func (s *Service) UploadAvatar(ctx context.Context, imageData []byte, filename s
 	}
 
 	s.decorateSelfUserStatus(user)
-
-	if s.hub != nil {
-		friends, _ := s.getFriendsList(ctx, id)
-
-		publicUser := *user
-		s.decoratePublicUserStatus(&publicUser)
-
-		profileEvent := &streamv1.ServerEvent{
-			EventId:   uuid.New().String(),
-			CreatedAt: timestamppb.Now(),
-			Payload: &streamv1.ServerEvent_ProfileUpdated{
-				ProfileUpdated: &streamv1.ProfileUpdated{
-					UserId:      userID,
-					DisplayName: publicUser.DisplayName,
-					AvatarUrl:   publicUser.AvatarURL,
-					Status:      publicUser.Status,
-					Bio:         publicUser.Bio,
-				},
-			},
-		}
-
-		for _, fid := range friends {
-			s.hub.BroadcastToUser(fid.String(), profileEvent)
-		}
-	}
+	s.broadcastProfileUpdated(ctx, id, user)
 
 	return user, av, nil
 }
@@ -449,8 +493,9 @@ func (s *Service) UpdateStatus(ctx context.Context, status string) (*User, error
 	}
 
 	preference := NormalizeStatusPreference(status)
+	column, invisible := splitStatusPreference(preference)
 
-	if err := s.repo.UpdateStatus(ctx, id, preference); err != nil {
+	if err := s.repo.UpdateStatus(ctx, id, column, invisible); err != nil {
 		return nil, err
 	}
 
@@ -461,11 +506,61 @@ func (s *Service) UpdateStatus(ctx context.Context, status string) (*User, error
 
 	s.decorateSelfUserStatus(user)
 
+	// Forced: a preference change must reach watchers even when the new
+	// preference is invisible, because "went invisible" is precisely the
+	// transition they need to see rendered as "went offline". Presence-driven
+	// broadcasts after this point are suppressed instead. See broadcastStatus.
 	if s.presence != nil {
-		s.presence.broadcastCurrentStatus(ctx, id)
+		s.presence.Refresh(ctx, id)
 	}
 
 	return user, nil
+}
+
+// UpdatePresence records a client-reported liveness change and returns the
+// caller's resulting effective status.
+//
+// Only StatusOnline and StatusIdle are accepted. StatusAway is rejected on
+// purpose: it means "the server stopped hearing from this client", is derived
+// from a dropped stream, and a client able to assert it could fake its own
+// disconnect -- appearing away to everyone while still receiving every event.
+// That is invisible mode without the audit trail, granted to anybody who can send
+// one RPC.
+//
+// The returned status is the effective one, so an invisible caller sees "offline"
+// here exactly as everybody else does. Returning their private preference would
+// make this RPC the one place the distinction is observable, and a client that
+// echoed it into a shared UI would leak it.
+func (s *Service) UpdatePresence(ctx context.Context, presence string) (string, error) {
+	userID := interceptor.GetUserID(ctx)
+	if userID == "" {
+		return "", errors.Unauthorized("user not authenticated")
+	}
+	id, err := uuid.Parse(userID)
+	if err != nil {
+		return "", errors.BadRequest("invalid user id")
+	}
+	if s.presence == nil {
+		return "", errors.Internal("presence is not configured", nil)
+	}
+
+	switch presence {
+	case StatusOnline:
+		err = s.presence.SetOnline(ctx, id)
+	case StatusIdle:
+		err = s.presence.SetIdle(ctx, id)
+	default:
+		return "", errors.BadRequest(`presence must be "online" or "idle"`)
+	}
+	if err != nil {
+		return "", err
+	}
+
+	preference, err := s.repo.GetStatusPreference(ctx, id)
+	if err != nil {
+		preference = StatusOnline
+	}
+	return EffectiveStatus(preference, s.presence.GetStatus(id)), nil
 }
 
 // DeleteAccount schedules the caller's own account for deletion and returns the

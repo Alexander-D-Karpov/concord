@@ -445,6 +445,114 @@ func (h *Handler) UpdateGuildSettings(ctx context.Context, req *guildsv1.UpdateG
 	return toProtoSettings(settings), nil
 }
 
+// GetGuildOnboarding handles the GetGuildOnboarding RPC; the MANAGE_GUILD gate
+// lives in the service.
+func (h *Handler) GetGuildOnboarding(ctx context.Context, req *guildsv1.GetGuildOnboardingRequest) (*guildsv1.GuildOnboarding, error) {
+	if req.GetGuildId() == "" {
+		return nil, errors.ToGRPCError(errors.BadRequest("guild_id is required"))
+	}
+
+	ob, err := h.service.GetOnboarding(ctx, req.GetGuildId())
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoOnboarding(ob), nil
+}
+
+// UpdateGuildOnboarding handles the UpdateGuildOnboarding RPC. Every field is
+// optional; an absent wrapper leaves that part of the configuration alone, and an
+// absent auto_roles message leaves the auto-role set alone (as against an empty
+// one, which clears it).
+func (h *Handler) UpdateGuildOnboarding(ctx context.Context, req *guildsv1.UpdateGuildOnboardingRequest) (*guildsv1.GuildOnboarding, error) {
+	if req.GetGuildId() == "" {
+		return nil, errors.ToGRPCError(errors.BadRequest("guild_id is required"))
+	}
+
+	u := OnboardingUpdate{
+		WelcomeEnabled:   optionalBool(req.GetWelcomeEnabled()),
+		WelcomeChannelID: stringWrapper(req.GetWelcomeChannelId()),
+		WelcomeMessage:   stringWrapper(req.GetWelcomeMessage()),
+		ScreeningEnabled: optionalBool(req.GetScreeningEnabled()),
+		ScreeningRules:   stringWrapper(req.GetScreeningRules()),
+		ScreenedRoleID:   stringWrapper(req.GetScreenedRoleId()),
+	}
+	if req.GetAutoRoles() != nil {
+		// GetRoleIds() on a present-but-empty message yields nil, which is exactly
+		// the "clear the set" instruction; the pointer is what distinguishes it from
+		// "leave it alone".
+		ids := req.GetAutoRoles().GetRoleIds()
+		u.AutoRoleIDs = &ids
+	}
+
+	ob, err := h.service.UpdateOnboarding(ctx, req.GetGuildId(), u)
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoOnboarding(ob), nil
+}
+
+// GetMemberScreening handles the GetMemberScreening RPC.
+func (h *Handler) GetMemberScreening(ctx context.Context, req *guildsv1.GetMemberScreeningRequest) (*guildsv1.MemberScreening, error) {
+	if req.GetGuildId() == "" {
+		return nil, errors.ToGRPCError(errors.BadRequest("guild_id is required"))
+	}
+
+	sc, err := h.service.GetMemberScreening(ctx, req.GetGuildId())
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoScreening(sc), nil
+}
+
+// AcceptMemberScreening handles the AcceptMemberScreening RPC. It returns the
+// refreshed screening view rather than an empty response, so a client learns in
+// one round trip that the acceptance stuck.
+func (h *Handler) AcceptMemberScreening(ctx context.Context, req *guildsv1.AcceptMemberScreeningRequest) (*guildsv1.MemberScreening, error) {
+	if req.GetGuildId() == "" {
+		return nil, errors.ToGRPCError(errors.BadRequest("guild_id is required"))
+	}
+
+	sc, err := h.service.AcceptMemberScreening(ctx, req.GetGuildId())
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoScreening(sc), nil
+}
+
+// toProtoOnboarding converts the domain configuration to the wire message.
+func toProtoOnboarding(ob Onboarding) *guildsv1.GuildOnboarding {
+	return &guildsv1.GuildOnboarding{
+		WelcomeEnabled:   ob.WelcomeEnabled,
+		WelcomeChannelId: derefUUID(ob.WelcomeChannelID),
+		WelcomeMessage:   ob.WelcomeMessage,
+		ScreeningEnabled: ob.ScreeningEnabled,
+		ScreeningRules:   ob.ScreeningRules,
+		ScreenedRoleId:   derefUUID(ob.ScreenedRoleID),
+		AutoRoleIds:      uuidStrings(ob.AutoRoleIDs),
+		ConfiguredBy:     derefUUID(ob.ConfiguredBy),
+		UpdatedAt:        timestamppb.New(ob.UpdatedAt),
+	}
+}
+
+// toProtoScreening converts a member's screening view to the wire message.
+func toProtoScreening(sc Screening) *guildsv1.MemberScreening {
+	return &guildsv1.MemberScreening{
+		Required: sc.Required,
+		Rules:    sc.Rules,
+		Accepted: sc.Accepted,
+	}
+}
+
+// optionalBool unwraps a BoolValue, yielding nil when the field is absent, which
+// is how the partial-update messages spell "leave this alone".
+func optionalBool(v *wrapperspb.BoolValue) *bool {
+	if v == nil {
+		return nil
+	}
+	b := v.GetValue()
+	return &b
+}
+
 // toProtoGuild converts a domain Guild to the wire commonv1.Guild. The nullable
 // columns collapse to the empty string on the wire, which is how proto3 scalars
 // spell "unset".
@@ -523,7 +631,6 @@ func uuidStrings(ids []uuid.UUID) []string {
 // toProtoSettings converts domain settings to the wire message.
 func toProtoSettings(s GuildSettings) *guildsv1.GuildSettings {
 	return &guildsv1.GuildSettings{
-		RequireApproval:     s.RequireApproval,
 		MemberCap:           int32(s.MemberCap),
 		RetentionDays:       int32(s.RetentionDays),
 		LinkPreviewsEnabled: s.LinkPreviewsEnabled,
@@ -536,7 +643,6 @@ func toProtoSettings(s GuildSettings) *guildsv1.GuildSettings {
 // fromProtoSettings converts the wire settings message to the domain struct.
 func fromProtoSettings(s *guildsv1.GuildSettings) GuildSettings {
 	return GuildSettings{
-		RequireApproval:     s.GetRequireApproval(),
 		MemberCap:           int(s.GetMemberCap()),
 		RetentionDays:       int(s.GetRetentionDays()),
 		LinkPreviewsEnabled: s.GetLinkPreviewsEnabled(),

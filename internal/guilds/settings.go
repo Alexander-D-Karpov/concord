@@ -29,8 +29,13 @@ func settingsCacheKey(guildID uuid.UUID) string {
 // and is_private are absent for a different reason — they moved: slow mode is a
 // per-channel concern and lives on channels, and public/private is is_public on the
 // guild row itself.
+//
+// require_approval is absent for a third reason: it was never implemented.
+// It was stored, echoed back and audited, and read by no enforcement path at all,
+// so switching it on changed nothing. Migration 042 drops the column and member
+// screening (see onboarding.go) is what now expresses "vet people before they can
+// participate" — through the permission system rather than beside it.
 type GuildSettings struct {
-	RequireApproval     bool // advisory
 	MemberCap           int  // 0 = unlimited
 	RetentionDays       int  // 0 = keep forever
 	LinkPreviewsEnabled bool // advisory
@@ -65,11 +70,11 @@ func (r *Repository) GetSettings(ctx context.Context, guildID uuid.UUID) (GuildS
 	s := defaultGuildSettings()
 
 	err := r.pool.QueryRow(ctx, `
-		SELECT require_approval, member_cap, retention_days,
+		SELECT member_cap, retention_days,
 		       link_previews_enabled, gifs_enabled, stickers_enabled
 		FROM guild_settings WHERE guild_id = $1
 	`, guildID).Scan(
-		&s.RequireApproval, &s.MemberCap, &s.RetentionDays,
+		&s.MemberCap, &s.RetentionDays,
 		&s.LinkPreviewsEnabled, &s.GifsEnabled, &s.StickersEnabled,
 	)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -100,18 +105,17 @@ func (r *Repository) UpdateSettings(ctx context.Context, guildID uuid.UUID, s Gu
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO guild_settings
-			(guild_id, require_approval, member_cap, retention_days,
+			(guild_id, member_cap, retention_days,
 			 link_previews_enabled, gifs_enabled, stickers_enabled, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+		VALUES ($1, $2, $3, $4, $5, $6, NOW())
 		ON CONFLICT (guild_id) DO UPDATE SET
-			require_approval = EXCLUDED.require_approval,
 			member_cap = EXCLUDED.member_cap,
 			retention_days = EXCLUDED.retention_days,
 			link_previews_enabled = EXCLUDED.link_previews_enabled,
 			gifs_enabled = EXCLUDED.gifs_enabled,
 			stickers_enabled = EXCLUDED.stickers_enabled,
 			updated_at = NOW()
-	`, guildID, s.RequireApproval, s.MemberCap, s.RetentionDays,
+	`, guildID, s.MemberCap, s.RetentionDays,
 		s.LinkPreviewsEnabled, s.GifsEnabled, s.StickersEnabled,
 	); err != nil {
 		return err

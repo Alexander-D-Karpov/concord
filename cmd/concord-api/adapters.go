@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"strconv"
+	"time"
 
 	calendarv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/calendar/v1"
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
 	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
 	tasksv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/tasks/v1"
+	"github.com/Alexander-D-Karpov/concord/internal/automod"
 	"github.com/Alexander-D-Karpov/concord/internal/channels"
 	"github.com/Alexander-D-Karpov/concord/internal/chat"
 	"github.com/Alexander-D-Karpov/concord/internal/dm"
@@ -16,6 +18,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/Alexander-D-Karpov/concord/internal/perms"
+	"github.com/Alexander-D-Karpov/concord/internal/roles"
 	"github.com/Alexander-D-Karpov/concord/internal/social/blocks"
 	"github.com/Alexander-D-Karpov/concord/internal/voiceassign"
 	"github.com/google/uuid"
@@ -35,17 +38,37 @@ type guildGateway struct {
 	service *guilds.Service
 	repo    *guilds.Repository
 	perms   perms.Checker
+	raid    raidWatcher
+}
+
+// raidWatcher is the anti-raid half of automod, as this adapter needs it.
+// Declared here rather than imported so the join path does not depend on the
+// whole automod service.
+type raidWatcher interface {
+	// InviteAllowed reports whether invites are currently paused by a lockdown.
+	InviteAllowed(ctx context.Context, guildID uuid.UUID) error
+	// ObserveJoin records a join for velocity tracking. Advisory: it runs after
+	// the membership commits and never blocks it.
+	ObserveJoin(ctx context.Context, guildID, userID uuid.UUID) (automod.JoinVerdict, error)
 }
 
 // newGuildGateway builds the adapter satisfying invites.GuildGateway.
-func newGuildGateway(service *guilds.Service, repo *guilds.Repository, checker perms.Checker) *guildGateway {
-	return &guildGateway{service: service, repo: repo, perms: checker}
+func newGuildGateway(service *guilds.Service, repo *guilds.Repository, checker perms.Checker, raid raidWatcher) *guildGateway {
+	return &guildGateway{service: service, repo: repo, perms: checker, raid: raid}
 }
 
 // CanManageInvites defers to the permission system: managing invites is the
 // CREATE_INVITE permission, which @everyone carries by default and a guild can
 // revoke by editing that role. This is what the old who_can_invite setting became.
 func (g *guildGateway) CanManageInvites(ctx context.Context, guildID, userID uuid.UUID) error {
+	// A raid lockdown pauses invites regardless of who holds CREATE_INVITE: the
+	// point of the lockdown is to stop the inflow, and the attacker may well be
+	// using a legitimately-issued permission.
+	if g.raid != nil {
+		if err := g.raid.InviteAllowed(ctx, guildID); err != nil {
+			return err
+		}
+	}
 	return g.perms.RequireGuild(ctx, guildID, userID, permissions.CreateInvite)
 }
 
@@ -63,6 +86,16 @@ func (g *guildGateway) JoinFromInvite(ctx context.Context, guildID, userID uuid.
 	member, err := g.repo.GetMember(ctx, guildID, userID)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// Velocity tracking runs after the membership commits and is advisory: a raid
+	// verdict must never be the reason a join fails, since refusing loses the
+	// person with no appeal, while a queued joiner can still be kicked through
+	// machinery that already has permissions and an audit trail.
+	if g.raid != nil {
+		if _, err := g.raid.ObserveJoin(ctx, guildID, userID); err != nil {
+			return guildToProto(guild), memberToProto(member), nil
+		}
 	}
 	return guildToProto(guild), memberToProto(member), nil
 }
@@ -372,4 +405,88 @@ func (s taskEventSink) PublishToUser(_ context.Context, userID uuid.UUID, ev *ta
 		return
 	}
 	s.hub.BroadcastToUser(userID.String(), out)
+}
+
+// guildWelcomeSender posts a guild's welcome message when someone joins.
+//
+// internal/guilds renders the text and decides whether to send; it deliberately
+// does not decide the author, because that is a chat concern and guilds cannot
+// import chat. The author is the guild owner: the one member guaranteed to hold
+// SEND_MESSAGES in every channel, so a welcome cannot fail because the owner
+// configured a channel the sender happens to be denied.
+type guildWelcomeSender struct {
+	chat   *chat.Service
+	guilds *guilds.Repository
+	logger *zap.Logger
+}
+
+// newGuildWelcomeSender builds the adapter satisfying guilds.WelcomeSender.
+func newGuildWelcomeSender(chatService *chat.Service, repo *guilds.Repository, logger *zap.Logger) *guildWelcomeSender {
+	return &guildWelcomeSender{chat: chatService, guilds: repo, logger: logger}
+}
+
+// SendWelcome posts content to channelID, mentioning the new member.
+func (w *guildWelcomeSender) SendWelcome(ctx context.Context, guildID, channelID, userID uuid.UUID, content string) error {
+	guild, err := w.guilds.GetByID(ctx, guildID)
+	if err != nil {
+		return err
+	}
+	_, err = w.chat.SendMessage(ctx, chat.SendMessageParams{
+		RoomID:     channelID.String(),
+		Content:    content,
+		MentionIDs: []uuid.UUID{userID},
+		ActorID:    guild.OwnerID,
+	})
+	return err
+}
+
+// reactionRoleBridge adapts roles.ReactionRoleService to chat's dispatcher
+// interface.
+//
+// The two packages describe the same operation with their own types on purpose:
+// chat must not import roles (roles already reaches into chat's concepts, so the
+// reverse edge would be a cycle), and roles must not import chat. The translation
+// is three field copies, and it lives here for the same reason every other
+// cross-package edge in this file does.
+type reactionRoleBridge struct{ svc *roles.ReactionRoleService }
+
+// OnReactionAdded forwards a reaction to the role dispatcher.
+func (b reactionRoleBridge) OnReactionAdded(ctx context.Context, channelID uuid.UUID, messageID int64, userID uuid.UUID, emoji string) (chat.ReactionRoleOutcome, error) {
+	effect, err := b.svc.OnReactionAdded(ctx, channelID, messageID, userID, emoji)
+	return toChatOutcome(effect), err
+}
+
+// OnReactionRemoved forwards a reaction removal to the role dispatcher.
+func (b reactionRoleBridge) OnReactionRemoved(ctx context.Context, channelID uuid.UUID, messageID int64, userID uuid.UUID, emoji string) (chat.ReactionRoleOutcome, error) {
+	effect, err := b.svc.OnReactionRemoved(ctx, channelID, messageID, userID, emoji)
+	return toChatOutcome(effect), err
+}
+
+// toChatOutcome copies the stale-reaction list across the package boundary.
+func toChatOutcome(effect roles.ReactionRoleEffect) chat.ReactionRoleOutcome {
+	if len(effect.StaleReactions) == 0 {
+		return chat.ReactionRoleOutcome{}
+	}
+	stale := make([]chat.StaleReaction, 0, len(effect.StaleReactions))
+	for _, s := range effect.StaleReactions {
+		stale = append(stale, chat.StaleReaction{
+			ChannelID: s.ChannelID, MessageID: s.MessageID,
+			UserID: s.UserID, Emoji: s.Emoji,
+		})
+	}
+	return chat.ReactionRoleOutcome{StaleReactions: stale}
+}
+
+// automodModerator lets automod apply a timeout without writing guild_members
+// itself.
+//
+// It deliberately does NOT re-check permissions: automod is the actor here, not a
+// user acting through it, and routing an automatic action through a human
+// permission check would make enforcement depend on whoever happened to trip the
+// rule.
+type automodModerator struct{ repo *guilds.Repository }
+
+// TimeoutMember silences a member until the given deadline.
+func (m automodModerator) TimeoutMember(ctx context.Context, guildID, userID uuid.UUID, until time.Time) error {
+	return m.repo.SetMemberTimeout(ctx, guildID, userID, &until)
 }

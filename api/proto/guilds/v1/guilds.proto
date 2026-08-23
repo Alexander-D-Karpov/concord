@@ -159,7 +159,13 @@ message GuildSettings {
   reserved 1;
   reserved "who_can_invite";
 
-  bool require_approval = 2;
+  // require_approval is gone (migration 042). It was stored, echoed back and
+  // audited, and read by no enforcement path at all — a switch that changed
+  // nothing. What it promised is now member screening, below, which gates
+  // participation through the permission system instead of beside it.
+  reserved 2;
+  reserved "require_approval";
+
   int32 member_cap = 3;
   int32 retention_days = 4;
   bool link_previews_enabled = 5;
@@ -172,6 +178,65 @@ message UpdateGuildSettingsRequest {
   string guild_id = 1;
   GuildSettings settings = 2;
 }
+
+// GuildOnboarding is everything that happens to somebody between "accepted an
+// invite" and "is a participating member": the welcome post, the roles handed
+// out on arrival, and the rules they must accept first.
+//
+// The role fields carry an authority, not just a preference: every automatic
+// grant is re-checked against configured_by's CURRENT permissions and rank, so a
+// configuration made by an administrator who was later demoted stops working
+// rather than outliving them.
+message GuildOnboarding {
+  bool welcome_enabled = 1;
+  string welcome_channel_id = 2;
+  // Supports {user} (a mention of the joiner), {guild} and {member_count}.
+  string welcome_message = 3;
+
+  bool screening_enabled = 4;
+  string screening_rules = 5;
+  // The role granted when a member accepts the rules. Screening is a POSITIVE
+  // gate: the guild moves participation permissions off @everyone and onto this
+  // role, so "has not accepted yet" is answered by the ordinary permission
+  // resolver and needs no new check anywhere.
+  string screened_role_id = 6;
+
+  // Roles granted to every new member on join. A set: order is not meaningful.
+  repeated string auto_role_ids = 7;
+
+  // Empty once the configuring account is deleted, which disables every
+  // automatic grant until an administrator reconfigures.
+  string configured_by = 8;
+  google.protobuf.Timestamp updated_at = 9;
+}
+
+message GetGuildOnboardingRequest { string guild_id = 1; }
+
+// AutoRoleList wraps the auto-role set so that "leave it alone" (field absent)
+// stays distinguishable from "make it empty" (field present, list empty). A bare
+// repeated field cannot express the difference.
+message AutoRoleList { repeated string role_ids = 1; }
+
+message UpdateGuildOnboardingRequest {
+  string guild_id = 1;
+  google.protobuf.BoolValue welcome_enabled = 2;
+  google.protobuf.StringValue welcome_channel_id = 3;   // "" clears
+  google.protobuf.StringValue welcome_message = 4;
+  google.protobuf.BoolValue screening_enabled = 5;
+  google.protobuf.StringValue screening_rules = 6;
+  google.protobuf.StringValue screened_role_id = 7;     // "" clears
+  AutoRoleList auto_roles = 8;
+}
+
+// MemberScreening is the joiner's own view: what they must agree to, and
+// whether they already have.
+message MemberScreening {
+  bool required = 1;
+  string rules = 2;
+  bool accepted = 3;
+}
+message GetMemberScreeningRequest { string guild_id = 1; }
+message AcceptMemberScreeningRequest { string guild_id = 1; }
 
 message EmptyResponse {}
 
@@ -251,5 +316,23 @@ service GuildsService {
   }
   rpc UpdateGuildSettings(UpdateGuildSettingsRequest) returns (GuildSettings) {
     option (google.api.http) = { patch: "/v1/guilds/{guild_id}/settings" body: "*" };
+  }
+
+  // Onboarding configuration. Reading and writing both require MANAGE_GUILD:
+  // the configuration names roles and the channel the welcome is posted to.
+  rpc GetGuildOnboarding(GetGuildOnboardingRequest) returns (GuildOnboarding) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/onboarding" };
+  }
+  rpc UpdateGuildOnboarding(UpdateGuildOnboardingRequest) returns (GuildOnboarding) {
+    option (google.api.http) = { patch: "/v1/guilds/{guild_id}/onboarding" body: "*" };
+  }
+
+  // The joiner's half of screening. Any member may read the rules — they have
+  // to, in order to accept them — and accepting grants the screened role.
+  rpc GetMemberScreening(GetMemberScreeningRequest) returns (MemberScreening) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/screening" };
+  }
+  rpc AcceptMemberScreening(AcceptMemberScreeningRequest) returns (MemberScreening) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/screening/accept" body: "*" };
   }
 }

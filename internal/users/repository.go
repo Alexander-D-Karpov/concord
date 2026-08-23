@@ -16,6 +16,11 @@ import (
 // StatusPreference and the effective Status are derived at the service layer.
 // PasswordHash and the OAuth fields are nil for accounts lacking that credential,
 // and a non-nil DeletedAt marks a soft-deleted account excluded from queries.
+//
+// Invisible is the second half of the status preference and is stored separately
+// from Status on purpose: an invisible user's Status column reads 'offline', so
+// the several packages that hand-roll their own `JOIN users` and return
+// users.status raw cannot leak the state. See migration 041 and EffectiveStatus.
 type User struct {
 	ID                 uuid.UUID
 	Handle             string
@@ -31,6 +36,29 @@ type User struct {
 	DeletedAt          *time.Time
 	PurgeAfter         *time.Time
 	StatusPreference   string
+
+	// Invisible marks the user as connected-but-rendered-offline. Never returned
+	// to anyone but its owner.
+	Invisible bool
+
+	// BannerURL is the profile backdrop; empty when unset.
+	BannerURL string
+	// Pronouns is a short self-description label ("she/her"); empty when unset.
+	Pronouns string
+
+	// BirthdayMonth/Day are set together or both nil. BirthdayYear is
+	// independently nil when the user withheld it -- see Birthday.
+	BirthdayMonth *int16
+	BirthdayDay   *int16
+	BirthdayYear  *int16
+	// BirthdayVisibility is "private" (default), "friends" or "public".
+	BirthdayVisibility string
+
+	// CustomStatus* hold the free-text status line. Expiry is applied on read by
+	// ActiveCustomStatus, so these may describe an already-expired status.
+	CustomStatusText      string
+	CustomStatusEmoji     string
+	CustomStatusExpiresAt *time.Time
 }
 
 // UserAvatar is one entry in a user's avatar history, referencing the stored full
@@ -69,8 +97,6 @@ const (
 	userCacheTTL = 5 * time.Minute
 	// userByHandleTTL is how long a cached handle→ID mapping stays valid.
 	userByHandleTTL = 5 * time.Minute
-	// userStatusCacheTTL is how long a cached user status stays valid (kept short since status changes often).
-	userStatusCacheTTL = 1 * time.Minute
 )
 
 // userCacheKey returns the cache key for a full user record by ID.
@@ -83,25 +109,44 @@ func (r *Repository) userHandleCacheKey(handle string) string {
 	return fmt.Sprintf("user:handle:%s", handle)
 }
 
-// userStatusCacheKey returns the cache key for a user's cached status.
+// userStatusCacheKey returns the cache key an older build used for a user's raw
+// status column.
+//
+// Nothing writes it any more: the read that justified it returned users.status
+// unfiltered, which is precisely the value that must not escape this package now
+// that 'invisible' exists as a state. The key is still evicted, because a
+// rolling deploy leaves entries written by the previous binary behind and a
+// stale one must not outlive the record it describes.
 func (r *Repository) userStatusCacheKey(id uuid.UUID) string {
 	return fmt.Sprintf("user:status:%s", id.String())
 }
 
 // userFullColumns is the SELECT column list matching scanFullUser's scan order.
-const userFullColumns = `id, handle, display_name, avatar_url, avatar_thumbnail_url, bio, status, password_hash, oauth_provider, oauth_subject, created_at, deleted_at, purge_after`
+const userFullColumns = `id, handle, display_name, avatar_url, avatar_thumbnail_url, bio, status, password_hash, oauth_provider, oauth_subject, created_at, deleted_at, purge_after, invisible, COALESCE(banner_url, ''), COALESCE(pronouns, ''), birthday_month, birthday_day, birthday_year, COALESCE(birthday_visibility, 'private'), COALESCE(custom_status_text, ''), COALESCE(custom_status_emoji, ''), custom_status_expires_at`
 
-// scanFullUser scans a full user row (in userFullColumns order), mapping
-// pgx.ErrNoRows to a NotFound error.
-func scanFullUser(row pgx.Row) (*User, error) {
-	user := &User{}
-	err := row.Scan(
+// scanUserRow scans a full user row in userFullColumns order. Shared by
+// scanFullUser and the multi-row readers so the two can never drift out of
+// step -- they did not used to be shared, and a column added to one list but not
+// the other is a scan error that only shows up on the batch path.
+func scanUserRow(row pgx.Row, user *User) error {
+	return row.Scan(
 		&user.ID, &user.Handle, &user.DisplayName,
 		&user.AvatarURL, &user.AvatarThumbnailURL,
 		&user.Bio, &user.Status, &user.PasswordHash,
 		&user.OAuthProvider, &user.OAuthSubject,
 		&user.CreatedAt, &user.DeletedAt, &user.PurgeAfter,
+		&user.Invisible, &user.BannerURL, &user.Pronouns,
+		&user.BirthdayMonth, &user.BirthdayDay, &user.BirthdayYear,
+		&user.BirthdayVisibility,
+		&user.CustomStatusText, &user.CustomStatusEmoji, &user.CustomStatusExpiresAt,
 	)
+}
+
+// scanFullUser scans a full user row (in userFullColumns order), mapping
+// pgx.ErrNoRows to a NotFound error.
+func scanFullUser(row pgx.Row) (*User, error) {
+	user := &User{}
+	err := scanUserRow(row, user)
 	if err == pgx.ErrNoRows {
 		return nil, errors.NotFound("user not found")
 	}
@@ -260,12 +305,17 @@ func (r *Repository) UpdateAvatar(ctx context.Context, id uuid.UUID, avatarURL, 
 	return nil
 }
 
-// UpdateStatus persists the user's status preference, refreshes the cached status
-// entry, and invalidates the cached full user record. Returns NotFound if the user
-// is missing or soft-deleted.
-func (r *Repository) UpdateStatus(ctx context.Context, id uuid.UUID, status string) error {
-	query := `UPDATE users SET status = $2 WHERE id = $1 AND deleted_at IS NULL`
-	result, err := r.pool.Exec(ctx, query, id, status)
+// UpdateStatus persists the user's status preference as the pair (rendered
+// status, invisible flag), refreshes the cached status entry, and invalidates the
+// cached full user record. Returns NotFound if the user is missing or soft-deleted.
+//
+// The caller must pass a status that is safe to render raw -- for an invisible
+// user that is StatusOffline, with invisible true. Writing 'invisible' into the
+// status column would publish the state to every package that selects it without
+// going through EffectiveStatus; see migration 041.
+func (r *Repository) UpdateStatus(ctx context.Context, id uuid.UUID, status string, invisible bool) error {
+	query := `UPDATE users SET status = $2, invisible = $3 WHERE id = $1 AND deleted_at IS NULL`
+	result, err := r.pool.Exec(ctx, query, id, status, invisible)
 	if err != nil {
 		return err
 	}
@@ -273,34 +323,9 @@ func (r *Repository) UpdateStatus(ctx context.Context, id uuid.UUID, status stri
 		return errors.NotFound("user not found")
 	}
 	if r.cache != nil {
-		_ = r.cache.Set(ctx, r.userStatusCacheKey(id), status, userStatusCacheTTL)
-		_ = r.cache.Delete(ctx, r.userCacheKey(id))
+		_ = r.cache.Delete(ctx, r.userCacheKey(id), r.userStatusCacheKey(id))
 	}
 	return nil
-}
-
-// GetStatus returns the user's stored status, reading through the short-lived
-// status cache when enabled. Returns NotFound if the user is missing or soft-deleted.
-func (r *Repository) GetStatus(ctx context.Context, id uuid.UUID) (string, error) {
-	if r.cache != nil {
-		var status string
-		if err := r.cache.Get(ctx, r.userStatusCacheKey(id), &status); err == nil {
-			return status, nil
-		}
-	}
-	query := `SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL`
-	var status string
-	err := r.pool.QueryRow(ctx, query, id).Scan(&status)
-	if err == pgx.ErrNoRows {
-		return "", errors.NotFound("user not found")
-	}
-	if err != nil {
-		return "", err
-	}
-	if r.cache != nil {
-		_ = r.cache.Set(ctx, r.userStatusCacheKey(id), status, userStatusCacheTTL)
-	}
-	return status, nil
 }
 
 // GetMultipleByIDs returns the non-deleted users for the given IDs. With caching
@@ -339,13 +364,7 @@ func (r *Repository) GetMultipleByIDs(ctx context.Context, ids []uuid.UUID) ([]*
 
 	for rows.Next() {
 		user := &User{}
-		if err := rows.Scan(
-			&user.ID, &user.Handle, &user.DisplayName,
-			&user.AvatarURL, &user.AvatarThumbnailURL,
-			&user.Bio, &user.Status, &user.PasswordHash,
-			&user.OAuthProvider, &user.OAuthSubject,
-			&user.CreatedAt, &user.DeletedAt, &user.PurgeAfter,
-		); err != nil {
+		if err := scanUserRow(rows, user); err != nil {
 			return nil, err
 		}
 		users = append(users, user)
@@ -360,8 +379,12 @@ func (r *Repository) GetMultipleByIDs(ctx context.Context, ids []uuid.UUID) ([]*
 // matches query (case-insensitive substring), ranked with exact and prefix handle
 // matches first.
 func (r *Repository) Search(ctx context.Context, query string, limit int) ([]*User, error) {
+	// invisible is selected alongside status because the two together are the
+	// preference; a reader that took status alone would treat an invisible user as
+	// a plain offline one. Both paths render "offline" today, but the pair keeps
+	// storedPreference honest wherever it is called.
 	sqlQuery := `
-		SELECT id, handle, display_name, avatar_url, avatar_thumbnail_url, status, created_at
+		SELECT id, handle, display_name, avatar_url, avatar_thumbnail_url, status, invisible, created_at
 		FROM users
 		WHERE deleted_at IS NULL
 		AND (handle ILIKE '%' || $1 || '%' OR display_name ILIKE '%' || $1 || '%')
@@ -384,7 +407,7 @@ func (r *Repository) Search(ctx context.Context, query string, limit int) ([]*Us
 		if err := rows.Scan(
 			&user.ID, &user.Handle, &user.DisplayName,
 			&user.AvatarURL, &user.AvatarThumbnailURL,
-			&user.Status, &user.CreatedAt,
+			&user.Status, &user.Invisible, &user.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -400,7 +423,7 @@ func (r *Repository) ListByIDs(ctx context.Context, ids []uuid.UUID) ([]*User, e
 		return nil, nil
 	}
 	query := `
-		SELECT id, handle, display_name, avatar_url, avatar_thumbnail_url, status, bio, created_at
+		SELECT id, handle, display_name, avatar_url, avatar_thumbnail_url, status, invisible, bio, created_at
 		FROM users WHERE id = ANY($1) AND deleted_at IS NULL
 	`
 	rows, err := r.pool.Query(ctx, query, ids)
@@ -415,7 +438,7 @@ func (r *Repository) ListByIDs(ctx context.Context, ids []uuid.UUID) ([]*User, e
 		if err := rows.Scan(
 			&user.ID, &user.Handle, &user.DisplayName,
 			&user.AvatarURL, &user.AvatarThumbnailURL,
-			&user.Status, &user.Bio, &user.CreatedAt,
+			&user.Status, &user.Invisible, &user.Bio, &user.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -662,17 +685,27 @@ func (r *Repository) GetLatestUserAvatar(ctx context.Context, userID uuid.UUID) 
 	return av, err
 }
 
-// GetStatusPreference reads the user's stored status and normalizes it to one of
-// StatusDND, StatusOffline, or StatusOnline (the default for any other value).
+// GetStatusPreference reads the user's stored status preference and normalizes it
+// to one of StatusInvisible, StatusDND, StatusOffline, or StatusOnline (the
+// default for any other value).
+//
+// The invisible flag wins over the status column because the two are written as a
+// pair: going invisible stores ('offline', true), so reading the column alone
+// would report a plain offline user and the caller would lose the ability to
+// suppress presence fan-out. This is the one place the pair is put back together.
 func (r *Repository) GetStatusPreference(ctx context.Context, userID uuid.UUID) (string, error) {
 	var status string
+	var invisible bool
 
 	err := r.pool.QueryRow(ctx,
-		`SELECT COALESCE(status, 'online') FROM users WHERE id = $1`,
+		`SELECT COALESCE(status, 'online'), invisible FROM users WHERE id = $1`,
 		userID,
-	).Scan(&status)
+	).Scan(&status, &invisible)
 	if err != nil {
 		return "", err
+	}
+	if invisible {
+		return StatusInvisible, nil
 	}
 
 	switch status {
@@ -683,4 +716,223 @@ func (r *Repository) GetStatusPreference(ctx context.Context, userID uuid.UUID) 
 	default:
 		return StatusOnline, nil
 	}
+}
+
+// --- Profile ---
+
+// UpdateProfileDetails writes the profile fields that UpdateUserProfile owns and
+// invalidates the cached user record. Every argument is applied unconditionally,
+// so the caller is responsible for having merged partial input over the current
+// row first. Returns NotFound if the user is missing or soft-deleted.
+func (r *Repository) UpdateProfileDetails(ctx context.Context, u *User) error {
+	result, err := r.pool.Exec(ctx, `
+		UPDATE users SET
+			display_name = $2,
+			bio = $3,
+			pronouns = $4,
+			birthday_month = $5,
+			birthday_day = $6,
+			birthday_year = $7,
+			birthday_visibility = $8
+		WHERE id = $1 AND deleted_at IS NULL
+	`, u.ID, u.DisplayName, u.Bio, u.Pronouns,
+		u.BirthdayMonth, u.BirthdayDay, u.BirthdayYear, u.BirthdayVisibility)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return errors.NotFound("user not found")
+	}
+	if r.cache != nil {
+		_ = r.cache.Delete(ctx, r.userCacheKey(u.ID))
+	}
+	return nil
+}
+
+// UpdateBanner sets the user's banner URL (empty to clear it) and returns the URL
+// that was previously stored, so the caller can unlink the superseded file. It
+// returns NotFound if the user is missing or soft-deleted.
+//
+// The previous URL is captured by a locking CTE in the same statement rather
+// than by a preceding SELECT. Two concurrent banner uploads that each
+// read-then-wrote would both observe the same old value, so both would try to
+// unlink it and neither would unlink the file the other superseded -- leaving a
+// blob on disk that no row references and nothing will ever collect. Postgres
+// cannot return the pre-update row from RETURNING, hence the CTE.
+func (r *Repository) UpdateBanner(ctx context.Context, id uuid.UUID, bannerURL string) (string, error) {
+	var previous string
+	err := r.pool.QueryRow(ctx, `
+		WITH prev AS (
+			SELECT id, COALESCE(banner_url, '') AS old_url
+			FROM users WHERE id = $1 AND deleted_at IS NULL
+			FOR UPDATE
+		)
+		UPDATE users SET banner_url = $2
+		FROM prev WHERE users.id = prev.id
+		RETURNING prev.old_url
+	`, id, bannerURL).Scan(&previous)
+	if err == pgx.ErrNoRows {
+		return "", errors.NotFound("user not found")
+	}
+	if err != nil {
+		return "", err
+	}
+	if r.cache != nil {
+		_ = r.cache.Delete(ctx, r.userCacheKey(id))
+	}
+	return previous, nil
+}
+
+// SetCustomStatus writes the user's custom status line; expiresAt may be nil for
+// one that persists until changed. Returns NotFound if the user is missing or
+// soft-deleted.
+func (r *Repository) SetCustomStatus(ctx context.Context, id uuid.UUID, text, emoji string, expiresAt *time.Time) error {
+	result, err := r.pool.Exec(ctx, `
+		UPDATE users SET custom_status_text = $2, custom_status_emoji = $3, custom_status_expires_at = $4
+		WHERE id = $1 AND deleted_at IS NULL
+	`, id, text, emoji, expiresAt)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return errors.NotFound("user not found")
+	}
+	if r.cache != nil {
+		_ = r.cache.Delete(ctx, r.userCacheKey(id))
+	}
+	return nil
+}
+
+// AreFriends reports whether two users have an accepted friendship, which is what
+// the "friends" birthday visibility level resolves against.
+//
+// The pair is stored ordered (user_id1 < user_id2), so both orderings are matched
+// explicitly rather than relying on the caller to sort them.
+func (r *Repository) AreFriends(ctx context.Context, a, b uuid.UUID) (bool, error) {
+	if a == b {
+		return false, nil
+	}
+	var exists bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM friendships
+			WHERE (user_id1 = $1 AND user_id2 = $2) OR (user_id1 = $2 AND user_id2 = $1)
+		)
+	`, a, b).Scan(&exists)
+	return exists, err
+}
+
+// --- Connected accounts ---
+
+// connectionColumns is the SELECT column list matching scanConnection's order.
+const connectionColumns = `id, user_id, provider, external_id, display_name, profile_url, verified, visible, created_at`
+
+// scanConnection scans one user_connections row in connectionColumns order.
+func scanConnection(row pgx.Row, c *Connection) error {
+	return row.Scan(&c.ID, &c.UserID, &c.Provider, &c.ExternalID,
+		&c.DisplayName, &c.ProfileURL, &c.Verified, &c.Visible, &c.CreatedAt)
+}
+
+// CreateConnection inserts (or updates in place) a linked external account and
+// returns the stored row.
+//
+// It upserts on (user_id, provider, external_id) rather than erroring on a
+// duplicate: re-linking an account the user already linked is a retry, not a
+// conflict, and the natural client behaviour after a failed OAuth round trip is
+// to submit the same pair again.
+func (r *Repository) CreateConnection(ctx context.Context, c *Connection) error {
+	if c.ID == uuid.Nil {
+		c.ID = uuid.New()
+	}
+	query := fmt.Sprintf(`
+		INSERT INTO user_connections (id, user_id, provider, external_id, display_name, profile_url, verified, visible)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (user_id, provider, external_id) DO UPDATE
+		SET display_name = EXCLUDED.display_name,
+		    profile_url  = EXCLUDED.profile_url,
+		    visible      = EXCLUDED.visible
+		RETURNING %s
+	`, connectionColumns)
+	return scanConnection(r.pool.QueryRow(ctx, query,
+		c.ID, c.UserID, c.Provider, c.ExternalID, c.DisplayName, c.ProfileURL, c.Verified, c.Visible), c)
+}
+
+// GetConnection returns one connection by ID, or NotFound if absent.
+func (r *Repository) GetConnection(ctx context.Context, id uuid.UUID) (*Connection, error) {
+	c := &Connection{}
+	err := scanConnection(r.pool.QueryRow(ctx,
+		fmt.Sprintf(`SELECT %s FROM user_connections WHERE id = $1`, connectionColumns), id), c)
+	if err == pgx.ErrNoRows {
+		return nil, errors.NotFound("connection not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// ListConnections returns a user's connections oldest-first. When visibleOnly is
+// set, hidden connections are excluded by the query rather than filtered by the
+// caller, so a caller that forgets to filter cannot leak them.
+func (r *Repository) ListConnections(ctx context.Context, userID uuid.UUID, visibleOnly bool) ([]*Connection, error) {
+	query := fmt.Sprintf(`SELECT %s FROM user_connections WHERE user_id = $1`, connectionColumns)
+	if visibleOnly {
+		query += ` AND visible`
+	}
+	query += ` ORDER BY created_at, id`
+
+	rows, err := r.pool.Query(ctx, query, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Connection
+	for rows.Next() {
+		c := &Connection{}
+		if err := scanConnection(rows, c); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// CountConnections returns how many connections the user has, used to enforce
+// MaxConnectionsPerUser.
+func (r *Repository) CountConnections(ctx context.Context, userID uuid.UUID) (int, error) {
+	var n int
+	err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM user_connections WHERE user_id = $1`, userID).Scan(&n)
+	return n, err
+}
+
+// UpdateConnection writes a connection's display name, profile URL and visibility
+// and returns the stored row. Ownership is enforced in the WHERE clause, so a
+// caller cannot edit somebody else's connection even if it passes a valid ID.
+func (r *Repository) UpdateConnection(ctx context.Context, c *Connection) error {
+	query := fmt.Sprintf(`
+		UPDATE user_connections
+		SET display_name = $3, profile_url = $4, visible = $5
+		WHERE id = $1 AND user_id = $2
+		RETURNING %s
+	`, connectionColumns)
+	err := scanConnection(r.pool.QueryRow(ctx, query,
+		c.ID, c.UserID, c.DisplayName, c.ProfileURL, c.Visible), c)
+	if err == pgx.ErrNoRows {
+		return errors.NotFound("connection not found")
+	}
+	return err
+}
+
+// DeleteConnection removes one of the user's connections, returning NotFound when
+// it does not exist or belongs to somebody else.
+func (r *Repository) DeleteConnection(ctx context.Context, userID, id uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM user_connections WHERE id = $1 AND user_id = $2`, id, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.NotFound("connection not found")
+	}
+	return nil
 }

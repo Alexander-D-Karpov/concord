@@ -15,12 +15,25 @@ import (
 const (
 	// StatusOnline marks a user as actively connected.
 	StatusOnline = "online"
-	// StatusAway marks a user as idle but still connected.
+	// StatusAway marks a user whose stream has dropped but whose offline grace has
+	// not yet elapsed. Server-derived: no client may assert it, because it is the
+	// signal for "we stopped hearing from you" and a client that could claim it
+	// could forge its own disconnect.
 	StatusAway = "away"
+	// StatusIdle marks a connected user who has reported themselves inactive.
+	// Client-reported and deliberately distinct from StatusAway: only the client
+	// can see input activity, and only the server can see a dropped stream, so
+	// neither can be derived from the other.
+	StatusIdle = "idle"
 	// StatusOffline marks a user as not connected (the default when unknown).
 	StatusOffline = "offline"
 	// StatusDND ("do not disturb") is a user-chosen preference suppressing notifications.
 	StatusDND = "dnd"
+	// StatusInvisible is a user-chosen preference, never an effective status. An
+	// invisible user stays connected and keeps receiving everything while being
+	// rendered StatusOffline to everybody else; EffectiveStatus is what enforces
+	// that, and it is the only function permitted to translate this value.
+	StatusInvisible = "invisible"
 )
 
 // PresenceManager tracks each user's live presence in an in-memory map guarded by
@@ -116,6 +129,26 @@ func (pm *PresenceManager) SetAway(ctx context.Context, userID uuid.UUID) error 
 	return nil
 }
 
+// SetIdle records the user as idle in the in-memory map and, only if the state
+// actually changed, broadcasts the new effective status to friends and shared
+// rooms. Called when a client reports its own inactivity; see StatusIdle for why
+// this is not the same as SetAway.
+func (pm *PresenceManager) SetIdle(ctx context.Context, userID uuid.UUID) error {
+	pm.mu.Lock()
+	oldState := pm.currentState[userID]
+	pm.currentState[userID] = StatusIdle
+	// An idle report is also proof of life, so it cancels a pending offline the
+	// same way a heartbeat would. Without this, a client that reconnects and
+	// immediately reports idle would still be reaped to offline.
+	delete(pm.pendingOffline, userID)
+	pm.mu.Unlock()
+
+	if oldState != StatusIdle {
+		pm.broadcastCurrentStatus(ctx, userID)
+	}
+	return nil
+}
+
 // SetOffline records the user as offline in the in-memory map and, only if the
 // state actually changed, broadcasts the new effective status to friends and shared rooms.
 func (pm *PresenceManager) SetOffline(ctx context.Context, userID uuid.UUID) error {
@@ -172,10 +205,30 @@ func (pm *PresenceManager) GetStatus(userID uuid.UUID) string {
 	return StatusOffline
 }
 
-// broadcastCurrentStatus invalidates the user's cached record, computes their
-// effective status by combining the stored preference with live presence, and
-// emits a UserStatusChanged event to each friend and each shared room. A no-op if
-// no hub is configured; a failed preference lookup falls back to StatusOnline.
+// broadcastCurrentStatus announces a presence-driven transition (connect,
+// idle, disconnect, reap). It is suppressed entirely for invisible users; see
+// broadcastStatus.
+func (pm *PresenceManager) broadcastCurrentStatus(ctx context.Context, userID uuid.UUID) {
+	pm.broadcastStatus(ctx, userID, false)
+}
+
+// broadcastStatus invalidates the user's cached record, computes their effective
+// status by combining the stored preference with live presence, and emits a
+// UserStatusChanged event to each friend and each shared room. A no-op if no hub
+// is configured; a failed preference lookup falls back to StatusOnline.
+//
+// force distinguishes the two reasons this runs, and the distinction is a privacy
+// boundary rather than an optimisation. An invisible user's effective status is
+// StatusOffline at every point in their session, so the *content* of a
+// presence-driven broadcast never varies -- but its *timing* does, and a burst of
+// redundant "offline" events arriving the instant somebody opens their laptop
+// reconstructs exactly the activity invisible mode was chosen to hide. So
+// presence-driven broadcasts (force=false) are dropped for an invisible user.
+//
+// Preference changes (force=true) must still go out: the transition into
+// invisible is what tells watchers the user "went offline", and the transition
+// back out is what tells them the user returned. Both are indistinguishable from
+// a real disconnect and reconnect, which is the point.
 //
 // Blocked users are excluded from both fan-outs. The friend list is already
 // implicitly safe (blocking deletes the friendship), but the shared-room fan-out is
@@ -184,7 +237,7 @@ func (pm *PresenceManager) GetStatus(userID uuid.UUID) string {
 // person who blocked them. The relation is loaded exactly once, before the room
 // loop, so this is one extra cache read for the whole broadcast rather than one
 // query per recipient.
-func (pm *PresenceManager) broadcastCurrentStatus(ctx context.Context, userID uuid.UUID) {
+func (pm *PresenceManager) broadcastStatus(ctx context.Context, userID uuid.UUID, force bool) {
 	if pm.hub == nil {
 		return
 	}
@@ -194,6 +247,10 @@ func (pm *PresenceManager) broadcastCurrentStatus(ctx context.Context, userID uu
 	statusPreference, err := pm.repo.GetStatusPreference(ctx, userID)
 	if err != nil {
 		statusPreference = StatusOnline
+	}
+
+	if statusPreference == StatusInvisible && !force {
+		return
 	}
 
 	effective := EffectiveStatus(statusPreference, pm.GetStatus(userID))
@@ -269,6 +326,11 @@ func (pm *PresenceManager) getFriendsList(ctx context.Context, userID uuid.UUID)
 
 // Refresh re-broadcasts the user's current effective status without changing the
 // stored state, e.g. after a status-preference update.
+//
+// This is the forced variant: it is called when the *preference* changed, and
+// that transition must reach watchers even for an invisible user -- otherwise
+// switching to invisible would leave everyone seeing the stale "online" until
+// something else happened to move it.
 func (pm *PresenceManager) Refresh(ctx context.Context, userID uuid.UUID) {
-	pm.broadcastCurrentStatus(ctx, userID)
+	pm.broadcastStatus(ctx, userID, true)
 }

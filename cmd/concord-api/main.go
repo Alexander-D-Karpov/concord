@@ -40,6 +40,7 @@ import (
 
 	adminv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/admin/v1"
 	authv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/auth/v1"
+	automodv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/automod/v1"
 	calendarv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/calendar/v1"
 	callv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/call/v1"
 	channelsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/channels/v1"
@@ -60,6 +61,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/jwt"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/oauth"
+	"github.com/Alexander-D-Karpov/concord/internal/automod"
 	"github.com/Alexander-D-Karpov/concord/internal/calendar"
 	"github.com/Alexander-D-Karpov/concord/internal/call"
 	"github.com/Alexander-D-Karpov/concord/internal/channels"
@@ -294,14 +296,12 @@ func run() error {
 	chatService := chat.NewService(messagesRepo, channelsRepo, guildsRepo, eventsHub, aside, slowmodeSvc, mentionParser, editRecorder, editReader)
 	chatService.SetPermissionChecker(permsService)
 	chatService.SetBlocks(blocksService)
+	chatService.SetReactionRoles(reactionRoleBridge{roles.NewReactionRoleService(rolesService)})
+
 	chatHandler := chat.NewHandler(chatService, storageService, readTrackingSvc, typingSvc)
 
 	invitesRepo := invites.NewRepository(database.Pool)
 	invitesService := invites.NewService(invitesRepo, eventsHub, logger)
-	// guilds and invites need each other: an invite must consult guild permissions
-	// and complete a join, while guilds has no join RPC of its own. The adapter
-	// breaks the import cycle by living here, in the composition root.
-	invitesService.SetGuildGateway(newGuildGateway(guildsService, guildsRepo, permsService))
 	invitesHandler := invites.NewHandler(invitesService)
 
 	tasksService := tasks.NewService(tasks.NewRepository(database.Pool), taskEventSink{hub: eventsHub})
@@ -321,6 +321,10 @@ func run() error {
 	}
 	voiceAssignService.SetTCPPort(cfg.Voice.TCPPort)
 	guildsService.SetVoiceEvictor(newGuildVoiceEvictor(channelsRepo, voiceAssignService, logger))
+	// Auto-role and screening grants borrow the configuring admin's authority, so
+	// guilds needs a way to re-check it at grant time -- the admin may have been
+	// demoted since. roles.Service satisfies the interface structurally.
+	guildsService.SetRoleAuthority(rolesService)
 	if cfg.Voice.Debug {
 		logger.Warn("VOICE_DEBUG is ENABLED: voice-join RPCs skip the room-membership check and " +
 			"the rate-limit bypass token is honored (fast-join + easy stress for the throughput " +
@@ -375,6 +379,20 @@ func run() error {
 	guildsService.SetAuditLogger(auditLogger)
 	adminService := admin.NewService(guildsService, auditLogger)
 	adminHandler := admin.NewHandler(adminService)
+	// AutoMod evaluates every send. It fails open by construction, so an
+	// unreachable rule store costs filtering, never message delivery.
+	automodService := automod.NewService(automod.NewRepository(database.Pool), cacheClient, logger)
+	automodService.SetPermissionChecker(permsService)
+	automodService.SetAuditLogger(auditLogger)
+	automodService.SetModerator(automodModerator{guildsRepo})
+	chatService.SetAutoMod(automodService)
+	automodHandler := automod.NewHandler(automodService)
+
+	// guilds and invites need each other: an invite must consult guild permissions
+	// and complete a join, while guilds has no join RPC of its own. The adapter
+	// breaks the import cycle by living here, in the composition root, and also
+	// carries the anti-raid hooks so every join path shares them.
+	invitesService.SetGuildGateway(newGuildGateway(guildsService, guildsRepo, permsService, automodService))
 
 	pushRepo := push.NewRepository(database.Pool)
 	pushHandler := push.NewHandler(pushRepo)
@@ -392,6 +410,7 @@ func run() error {
 	// because features cannot import chat -- chat -> push -> features already
 	// exists. The scheduler starts only once the sender is installed: a delivery
 	// racing the setter would silently take the degraded path.
+	guildsService.SetWelcomeSender(newGuildWelcomeSender(chatService, guildsRepo, logger))
 	featuresService.SetScheduledSender(newScheduledSender(chatService, dmService))
 	go featuresService.RunScheduler(ctx)
 
@@ -507,6 +526,7 @@ func run() error {
 	invitesv1.RegisterInvitesServiceServer(grpcServer, invitesHandler)
 	rolesv1.RegisterRolesServiceServer(grpcServer, rolesHandler)
 	calendarv1.RegisterCalendarServiceServer(grpcServer, calendarHandler)
+	automodv1.RegisterAutoModServiceServer(grpcServer, automodHandler)
 	tasksv1.RegisterTasksServiceServer(grpcServer, tasksHandler)
 	streamv1.RegisterStreamServiceServer(grpcServer, streamHandler)
 	callv1.RegisterCallServiceServer(grpcServer, callHandler)

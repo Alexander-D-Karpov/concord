@@ -24,9 +24,185 @@ message UpdateProfileRequest {
   string bio = 3;
 }
 
+// UpdateStatusRequest sets the caller's status *preference*. Accepted values are
+// "online", "idle", "dnd", "invisible" and "offline"; anything else normalises to
+// "online" rather than erroring, so a client typo degrades instead of failing.
+//
+// "invisible" is a real, distinct preference and not a synonym for "offline": an
+// invisible user keeps receiving everything while being rendered offline to
+// everybody else. The difference is never observable from outside -- see
+// UpdatePresenceRequest and internal/users.EffectiveStatus.
 message UpdateStatusRequest {
   string status = 1;
 }
+
+// UpdatePresenceRequest reports the caller's *liveness* from the client, as
+// opposed to UpdateStatusRequest which records a stored preference.
+//
+// Only "online" and "idle" are accepted. Idle is client-reported ("this person
+// has not touched the keyboard in ten minutes") and is deliberately not the same
+// thing as "away", which this server derives itself when a stream drops and
+// which no client may claim. Letting a client assert "away" would let it forge
+// the disconnect signal; letting the server guess "idle" is impossible, since
+// input activity is only visible to the client.
+message UpdatePresenceRequest {
+  string presence = 1;
+}
+
+// UpdatePresenceResponse returns the caller's resulting *effective* status, which
+// for an invisible user is "offline" -- the same value everybody else sees.
+message UpdatePresenceResponse {
+  string status = 1;
+}
+
+// Birthday is a month/day with an optional year.
+//
+// year is 0 when withheld, which is the common case: a birthday is celebrated on
+// a day, but a year is an age, and an age is sensitive. The three fields are
+// separate rather than a date precisely so "no year" is representable at all --
+// a date type would force a sentinel year that is indistinguishable from a real
+// one. month/day are set together or the whole birthday is unset.
+message Birthday {
+  int32 month = 1;  // 1-12
+  int32 day = 2;    // 1-31, 29 February permitted
+  int32 year = 3;   // 0 when withheld
+}
+
+// CustomStatus is the free-text status line a user sets on themselves.
+//
+// expires_at is optional and advisory: an expired custom status simply stops
+// being returned, it is not swept by any background job. Absent expires_at means
+// it persists until changed.
+message CustomStatus {
+  string text = 1;
+  // emoji is either a literal Unicode emoji or a custom-emoji name in :shortcode:
+  // form. It is stored verbatim and rendered by the client.
+  string emoji = 2;
+  google.protobuf.Timestamp expires_at = 3;
+}
+
+// UserConnection is one linked external account (Steam, GitHub, Spotify, ...).
+//
+// This is not the account's login identity. A user has at most one OAuth login
+// pair; they may have many connections, and each carries its own visibility flag
+// so "show my GitHub, hide my Spotify" is expressible.
+message UserConnection {
+  string id = 1;
+  string provider = 2;
+  string external_id = 3;
+  string display_name = 4;
+  string profile_url = 5;
+  // verified is true only when the server completed an OAuth handshake with the
+  // provider. Self-asserted connections are false and clients should say so.
+  bool verified = 6;
+  // visible is returned as-is to the owner. Connections with visible=false are
+  // omitted entirely from other users' views rather than returned with a flag.
+  bool visible = 7;
+  google.protobuf.Timestamp created_at = 8;
+}
+
+// UserProfile is the full profile surface for one user.
+//
+// Two fields are self-only and are cleared when the profile belongs to somebody
+// else: status_preference (which would reveal an invisible user) and
+// birthday_visibility (which is a setting, not a fact about the person).
+// birthday and connections are already filtered by visibility before they get
+// here, so an absent birthday is indistinguishable from a hidden one.
+message UserProfile {
+  string user_id = 1;
+  string handle = 2;
+  string display_name = 3;
+  string avatar_url = 4;
+  string avatar_thumbnail_url = 5;
+  string banner_url = 6;
+  string bio = 7;
+  string pronouns = 8;
+  Birthday birthday = 9;
+  // birthday_visibility is "private", "friends" or "public"; self only.
+  string birthday_visibility = 10;
+  CustomStatus custom_status = 11;
+  repeated UserConnection connections = 12;
+  // status is the effective status others should render. Never the raw preference.
+  string status = 13;
+  // status_preference is the stored preference; self only, empty for other users.
+  string status_preference = 14;
+  google.protobuf.Timestamp created_at = 15;
+}
+
+message GetUserProfileRequest {
+  string user_id = 1;
+}
+
+message GetSelfProfileRequest {}
+
+// UpdateUserProfileRequest patches the caller's profile. Every field uses
+// explicit presence: an absent field is left alone, and a present-but-empty
+// string clears the value. This differs from the older UpdateProfile RPC, where
+// an empty string means "unchanged" and there is therefore no way to erase a bio.
+message UpdateUserProfileRequest {
+  optional string display_name = 1;
+  optional string bio = 2;
+  optional string pronouns = 3;
+  optional Birthday birthday = 4;
+  optional string birthday_visibility = 5;
+  // clear_birthday erases the birthday. A separate flag rather than an empty
+  // Birthday, because a zeroed message is ambiguous with "field not populated".
+  bool clear_birthday = 6;
+}
+
+message UploadBannerRequest {
+  bytes image_data = 1;
+  string filename = 2;
+}
+
+message UploadBannerResponse {
+  string banner_url = 1;
+}
+
+message DeleteBannerRequest {}
+
+message DeleteBannerResponse {}
+
+message SetCustomStatusRequest {
+  string text = 1;
+  string emoji = 2;
+  // expires_at must be in the future when set; omit for a status that persists
+  // until it is changed.
+  google.protobuf.Timestamp expires_at = 3;
+}
+
+message ClearCustomStatusRequest {}
+
+message ClearCustomStatusResponse {}
+
+message ListConnectionsRequest {
+  string user_id = 1;
+}
+
+message ListConnectionsResponse {
+  repeated UserConnection connections = 1;
+}
+
+message AddConnectionRequest {
+  string provider = 1;
+  string external_id = 2;
+  string display_name = 3;
+  string profile_url = 4;
+  bool visible = 5;
+}
+
+message UpdateConnectionRequest {
+  string connection_id = 1;
+  optional bool visible = 2;
+  optional string display_name = 3;
+  optional string profile_url = 4;
+}
+
+message DeleteConnectionRequest {
+  string connection_id = 1;
+}
+
+message DeleteConnectionResponse {}
 
 message SearchUsersRequest {
   string query = 1;
@@ -111,6 +287,86 @@ service UsersService {
     option (google.api.http) = {
       put: "/v1/users/me/status"
       body: "*"
+    };
+  }
+  // UpdatePresence reports client-observed liveness ("online" or "idle"). It is
+  // separate from UpdateStatus because one is an ephemeral fact the client alone
+  // can see and the other is a stored preference; conflating them would let a
+  // heartbeat silently overwrite a user's chosen "do not disturb".
+  rpc UpdatePresence(UpdatePresenceRequest) returns (UpdatePresenceResponse) {
+    option (google.api.http) = {
+      put: "/v1/users/me/presence"
+      body: "*"
+    };
+  }
+  // GetSelfProfile is declared BEFORE GetUserProfile because the gateway matches
+  // routes in declaration order and "me" would otherwise be captured by the
+  // {user_id} wildcard. GetSelf/GetUser above rely on the same ordering. The
+  // service also treats a literal "me" as self, so a reordering is a routing
+  // wart rather than a bug -- but the order is the fix.
+  rpc GetSelfProfile(GetSelfProfileRequest) returns (UserProfile) {
+    option (google.api.http) = {
+      get: "/v1/users/me/profile"
+    };
+  }
+  // GetUserProfile returns the extended profile surface, filtered for the caller.
+  // It is a separate RPC from GetUser rather than more fields on User because it
+  // costs an extra query (connections) and applies a visibility check, neither of
+  // which should be paid by the member-list and mention-resolution callers that
+  // make GetUser one of the hottest RPCs here.
+  rpc GetUserProfile(GetUserProfileRequest) returns (UserProfile) {
+    option (google.api.http) = {
+      get: "/v1/users/{user_id}/profile"
+    };
+  }
+  rpc UpdateUserProfile(UpdateUserProfileRequest) returns (UserProfile) {
+    option (google.api.http) = {
+      patch: "/v1/users/me/profile"
+      body: "*"
+    };
+  }
+  rpc UploadBanner(UploadBannerRequest) returns (UploadBannerResponse) {
+    option (google.api.http) = {
+      post: "/v1/users/me/banner"
+      body: "*"
+    };
+  }
+  rpc DeleteBanner(DeleteBannerRequest) returns (DeleteBannerResponse) {
+    option (google.api.http) = {
+      delete: "/v1/users/me/banner"
+    };
+  }
+  rpc SetCustomStatus(SetCustomStatusRequest) returns (CustomStatus) {
+    option (google.api.http) = {
+      put: "/v1/users/me/custom-status"
+      body: "*"
+    };
+  }
+  rpc ClearCustomStatus(ClearCustomStatusRequest) returns (ClearCustomStatusResponse) {
+    option (google.api.http) = {
+      delete: "/v1/users/me/custom-status"
+    };
+  }
+  rpc ListConnections(ListConnectionsRequest) returns (ListConnectionsResponse) {
+    option (google.api.http) = {
+      get: "/v1/users/{user_id}/connections"
+    };
+  }
+  rpc AddConnection(AddConnectionRequest) returns (UserConnection) {
+    option (google.api.http) = {
+      post: "/v1/users/me/connections"
+      body: "*"
+    };
+  }
+  rpc UpdateConnection(UpdateConnectionRequest) returns (UserConnection) {
+    option (google.api.http) = {
+      patch: "/v1/users/me/connections/{connection_id}"
+      body: "*"
+    };
+  }
+  rpc DeleteConnection(DeleteConnectionRequest) returns (DeleteConnectionResponse) {
+    option (google.api.http) = {
+      delete: "/v1/users/me/connections/{connection_id}"
     };
   }
   rpc SearchUsers(SearchUsersRequest) returns (SearchUsersResponse) {

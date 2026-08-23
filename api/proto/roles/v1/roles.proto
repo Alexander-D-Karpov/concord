@@ -5,6 +5,7 @@ package concord.roles.v1;
 option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/roles/v1;rolesv1";
 
 import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
 import "google/protobuf/wrappers.proto";
 import "common/v1/types.proto";
 
@@ -84,6 +85,46 @@ message PermissionDefinition {
 message ListPermissionDefinitionsRequest {}
 message ListPermissionDefinitionsResponse { repeated PermissionDefinition permissions = 1; }
 
+// ReactionRoleBinding maps one emoji on one message to one role: reacting
+// self-assigns it, and (depending on mode) un-reacting gives it back.
+//
+// The binding is authorized against the administrator who created it, both when
+// it is created and again on every grant — configured_by is the identity that
+// authority is borrowed from, not just an attribution.
+message ReactionRoleBinding {
+  string id = 1;
+  string guild_id = 2;
+  string channel_id = 3;
+  // Snowflake as a decimal string: message ids are 64-bit and a JSON number
+  // would lose precision above 2^53.
+  string message_id = 4;
+  // Canonical reaction value: a single unicode emoji, or "custom:<uuid>".
+  string emoji = 5;
+  string role_id = 6;
+  // "toggle" | "verify" | "pick_one"
+  string mode = 7;
+  // Mutual-exclusion group, guild-scoped. Set only for pick_one.
+  string group_key = 8;
+  // Empty once the configuring account has been deleted, which disables the
+  // binding: an unattributed grant has no authority behind it.
+  string configured_by = 9;
+  google.protobuf.Timestamp created_at = 10;
+}
+
+message ConfigureReactionRoleRequest {
+  string channel_id = 1;
+  string message_id = 2;
+  string emoji = 3;
+  string role_id = 4;
+  string mode = 5;        // defaults to "toggle"
+  string group_key = 6;   // required for pick_one, forbidden otherwise
+}
+
+message DeleteReactionRoleRequest { string binding_id = 1; }
+
+message ListReactionRolesRequest { string guild_id = 1; }
+message ListReactionRolesResponse { repeated ReactionRoleBinding bindings = 1; }
+
 message EmptyResponse {}
 
 service RolesService {
@@ -119,5 +160,17 @@ service RolesService {
   }
   rpc ListPermissionDefinitions(ListPermissionDefinitionsRequest) returns (ListPermissionDefinitionsResponse) {
     option (google.api.http) = { get: "/v1/permissions" };
+  }
+
+  // Reaction roles. Configuring one requires VIEW_CHANNEL and MANAGE_ROLES in
+  // the message's channel, plus the authority to grant the role itself.
+  rpc ConfigureReactionRole(ConfigureReactionRoleRequest) returns (ReactionRoleBinding) {
+    option (google.api.http) = { post: "/v1/channels/{channel_id}/reaction-roles" body: "*" };
+  }
+  rpc DeleteReactionRole(DeleteReactionRoleRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/reaction-roles/{binding_id}" };
+  }
+  rpc ListReactionRoles(ListReactionRolesRequest) returns (ListReactionRolesResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/reaction-roles" };
   }
 }

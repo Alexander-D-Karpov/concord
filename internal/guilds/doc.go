@@ -1,13 +1,42 @@
 // Package guilds owns the guild — the server container that sits above channels.
 //
 // It owns the guilds, guild_members, guild_bans, guild_voice_mutes,
-// guild_settings, and guild_word_filters tables: guild CRUD, discovery, member
-// management (nicknames, per-guild avatars, timeouts), bans, voice mutes, and
-// per-guild settings. Channels live in their own package; this package never
-// creates or reads them, it only stores the three channel-pointer columns
-// (system/rules/AFK) as opaque ids. Roles themselves — guild_roles, role_members,
-// channel_overwrites — belong to the roles service, not here; this package only
-// reads role_members to report which roles a member holds.
+// guild_settings, guild_word_filters, guild_onboarding, guild_auto_roles and
+// guild_screening_acceptances tables: guild CRUD, discovery, member management
+// (nicknames, per-guild avatars, timeouts), bans, voice mutes, per-guild
+// settings, and the member-onboarding flow. Channels live in their own package;
+// this package never creates them and reads them in exactly one place (verifying
+// that a configured welcome channel belongs to this guild), otherwise storing the
+// three channel-pointer columns (system/rules/AFK) as opaque ids. Roles
+// themselves — guild_roles, role_members, channel_overwrites — belong to the
+// roles service, not here; this package only reads role_members to report which
+// roles a member holds.
+//
+// # Onboarding
+//
+// Everything that happens between "accepted an invite" and "is a participating
+// member" hangs off Service.AddMember, the single join path (see onboarding.go):
+//
+//   - A welcome message is posted to a configured channel, through the injected
+//     WelcomeSender, because posting belongs to internal/chat.
+//   - Auto-roles are granted, through the injected RoleAuthority, because role
+//     hierarchy belongs to internal/roles.
+//   - Member screening gates participation. It is a ROLE-BASED gate, not a
+//     pending-member state: a guild moves the participation permissions off
+//     @everyone and onto a screened role, and accepting the rules grants that
+//     role. The consequence is that "has not been screened" needs no new check
+//     anywhere — every existing permission gate in the system already answers it,
+//     and channel overwrites compose with it for free. A pending-member column
+//     would instead have required every consumer (chat, voice, tasks, calendar,
+//     …) to learn about it, and every one that forgot would be a hole.
+//
+// Both role paths borrow the authority of the administrator recorded in
+// configured_by, and re-derive it on every grant: a configuration is a request
+// to re-exercise authority that must still exist, not a standing grant of it.
+//
+// require_approval used to live in GuildSettings. It was stored, echoed back and
+// audited, and read by no enforcement path at all. Migration 042 drops it; member
+// screening is what now expresses the intent behind it.
 //
 // # Authorization
 //

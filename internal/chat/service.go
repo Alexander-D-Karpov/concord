@@ -9,6 +9,7 @@ import (
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
 	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
+	"github.com/Alexander-D-Karpov/concord/internal/automod"
 	"github.com/Alexander-D-Karpov/concord/internal/channels"
 	"github.com/Alexander-D-Karpov/concord/internal/common/errors"
 	"github.com/Alexander-D-Karpov/concord/internal/events"
@@ -42,18 +43,20 @@ type MessagePusher interface {
 // recording, caches membership/messages/pins, and broadcasts stream events via
 // the hub. cache may be nil, in which case every path falls back to the repo.
 type Service struct {
-	repo       *Repository
-	hub        *events.Hub
-	channels   *channels.Repository
-	guilds     *guilds.Repository
-	cache      *cache.AsidePattern
-	slowmode   *slowmode.Service
-	mentions   *mentions.Parser
-	recorder   *editing.Recorder
-	editReader *editing.Reader
-	push       MessagePusher
-	perms      perms.Checker
-	blocks     *blocks.Service
+	repo          *Repository
+	hub           *events.Hub
+	channels      *channels.Repository
+	guilds        *guilds.Repository
+	cache         *cache.AsidePattern
+	slowmode      *slowmode.Service
+	mentions      *mentions.Parser
+	recorder      *editing.Recorder
+	editReader    *editing.Reader
+	push          MessagePusher
+	perms         perms.Checker
+	blocks        *blocks.Service
+	reactionRoles ReactionRoleDispatcher
+	automod       automod.Evaluator
 
 	previewQueue PreviewEnqueuer
 	previewStore PreviewStore
@@ -61,6 +64,10 @@ type Service struct {
 
 // SetPusher installs the push notifier used to notify room members of new messages.
 func (s *Service) SetPusher(p MessagePusher) { s.push = p }
+
+// SetAutoMod installs the automod evaluator run on every send. Until it is set,
+// no automod rule is evaluated; the rest of the send path is unchanged.
+func (s *Service) SetAutoMod(a automod.Evaluator) { s.automod = a }
 
 // SetBlocks installs the block service used by BlockedUserIDs.
 //
@@ -297,6 +304,24 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 	// Before slow mode, which has a side effect. See requireNotTimedOut.
 	if err := s.requireNotTimedOut(ctx, guildID, authorUUID); err != nil {
 		return nil, err
+	}
+
+	// AutoMod runs before the word filter and before slow mode. Before the filter
+	// because it decides on what the author actually wrote, not on a masked copy;
+	// before slow mode because a rejected message must not consume the cooldown
+	// stamp, for the same reason the timeout check sits above.
+	//
+	// EvaluateMessage cannot fail -- it returns no error at all -- so automod being
+	// unreachable degrades to an unfiltered message rather than a refused one. That
+	// is deliberate: the authorization checks above already ran and already failed
+	// closed, and a platform that stops accepting messages when a cache blips is a
+	// worse outcome than a filter gap.
+	if s.automod != nil {
+		if d := s.automod.EvaluateMessage(ctx, automod.Message{
+			GuildID: guildID, ChannelID: roomUUID, AuthorID: authorUUID, Content: params.Content,
+		}); d.Blocked() {
+			return nil, errors.BadRequest("message blocked by automod rule: " + d.BlockReason())
+		}
 	}
 
 	// Mask any configured filter words before the message is persisted or parsed.
@@ -758,6 +783,8 @@ func (s *Service) AddReaction(ctx context.Context, roomID string, messageID int6
 		})
 	}
 
+	s.dispatchReactionRole(ctx, msg.RoomID, messageID, userUUID, emoji, true)
+
 	return reaction, nil
 }
 
@@ -807,6 +834,10 @@ func (s *Service) RemoveReaction(ctx context.Context, roomID string, messageID i
 				},
 			},
 		})
+	}
+
+	if roomUUID, err := uuid.Parse(roomID); err == nil {
+		s.dispatchReactionRole(ctx, roomUUID, messageID, userUUID, emoji, false)
 	}
 
 	return nil

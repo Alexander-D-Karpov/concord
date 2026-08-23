@@ -112,6 +112,16 @@ func (p *Purger) PurgeOnce(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 
+	// Banner URLs, like avatars, must be read before the row is overwritten.
+	banners, err := p.collectBanners(ctx, tx, ids)
+	if err != nil {
+		return 0, err
+	}
+
+	// Every column added to the profile surface has to be listed here or the purge
+	// silently stops being a purge: a pronoun, a birthday and a custom status line
+	// are personal data, and a birthday in particular is the kind of thing an
+	// account is deleted to remove.
 	if _, err := tx.Exec(ctx, `
 		UPDATE users SET
 			handle = 'deleted_' || replace(id::text, '-', ''),
@@ -119,6 +129,16 @@ func (p *Purger) PurgeOnce(ctx context.Context) (int64, error) {
 			avatar_url = '',
 			avatar_thumbnail_url = '',
 			bio = '',
+			banner_url = '',
+			pronouns = '',
+			birthday_month = NULL,
+			birthday_day = NULL,
+			birthday_year = NULL,
+			birthday_visibility = 'private',
+			custom_status_text = '',
+			custom_status_emoji = '',
+			custom_status_expires_at = NULL,
+			invisible = FALSE,
 			password_hash = NULL,
 			oauth_provider = NULL,
 			oauth_subject = NULL,
@@ -129,6 +149,12 @@ func (p *Purger) PurgeOnce(ctx context.Context) (int64, error) {
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM user_avatars WHERE user_id = ANY($1)`, ids); err != nil {
+		return 0, err
+	}
+	// user_connections cascades on users.id, but the row is anonymised rather than
+	// deleted, so nothing would ever fire that cascade. Linked external accounts
+	// name the person more directly than anything else on the profile.
+	if _, err := tx.Exec(ctx, `DELETE FROM user_connections WHERE user_id = ANY($1)`, ids); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM push_devices WHERE user_id = ANY($1)`, ids); err != nil {
@@ -152,7 +178,52 @@ func (p *Purger) PurgeOnce(ctx context.Context) (int64, error) {
 	}
 
 	p.unlinkAvatars(avatars)
+	p.unlinkBanners(banners)
 	return int64(len(ids)), nil
+}
+
+// collectBanners reads the purged users' banner URLs inside the transaction, for
+// the same reason collectAvatars does: after the anonymising UPDATE the column is
+// empty and the file on disk is unreachable.
+func (p *Purger) collectBanners(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) ([]string, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT COALESCE(banner_url, '') FROM users WHERE id = ANY($1) AND COALESCE(banner_url, '') <> ''`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var url string
+		if err := rows.Scan(&url); err != nil {
+			return nil, err
+		}
+		out = append(out, url)
+	}
+	return out, rows.Err()
+}
+
+// unlinkBanners best-effort removes purged users' banner files after commit. A
+// URL that does not carry the configured storage prefix is counted and skipped
+// rather than guessed at; see unlinkAvatars.
+func (p *Purger) unlinkBanners(banners []string) {
+	if p.storagePath == "" || len(banners) == 0 {
+		return
+	}
+	orphans := 0
+	for _, u := range banners {
+		rel, ok := relativeStoragePath(p.storageURL, u)
+		if !ok {
+			orphans++
+			continue
+		}
+		DeleteBannerFile(p.storagePath, rel)
+	}
+	if orphans > 0 && p.logger != nil {
+		p.logger.Warn("purged banners left on disk: stored url did not match the configured storage base",
+			zap.Int("orphans", orphans))
+	}
 }
 
 // collectAvatars reads the avatar blob paths for the given users inside the

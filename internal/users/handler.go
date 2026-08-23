@@ -2,6 +2,7 @@ package users
 
 import (
 	"context"
+	"time"
 
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
 	usersv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/users/v1"
@@ -186,6 +187,235 @@ func (h *Handler) GetAvatarHistory(ctx context.Context, req *usersv1.GetAvatarHi
 		proto[i] = toProtoAvatarEntry(av)
 	}
 	return &usersv1.GetAvatarHistoryResponse{Avatars: proto}, nil
+}
+
+// UpdatePresence records a client-reported liveness change ("online" or "idle")
+// and returns the caller's resulting effective status.
+func (h *Handler) UpdatePresence(ctx context.Context, req *usersv1.UpdatePresenceRequest) (*usersv1.UpdatePresenceResponse, error) {
+	status, err := h.service.UpdatePresence(ctx, req.GetPresence())
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return &usersv1.UpdatePresenceResponse{Status: status}, nil
+}
+
+// GetUserProfile returns the given user's profile as the caller may see it; it
+// errors if user_id is empty.
+func (h *Handler) GetUserProfile(ctx context.Context, req *usersv1.GetUserProfileRequest) (*usersv1.UserProfile, error) {
+	if req.GetUserId() == "" {
+		return nil, errors.ToGRPCError(errors.BadRequest("user_id is required"))
+	}
+	profile, err := h.service.GetProfile(ctx, req.GetUserId())
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoProfile(profile), nil
+}
+
+// GetSelfProfile returns the caller's own profile, including the fields nobody
+// else may see.
+func (h *Handler) GetSelfProfile(ctx context.Context, req *usersv1.GetSelfProfileRequest) (*usersv1.UserProfile, error) {
+	profile, err := h.service.GetProfile(ctx, "")
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoProfile(profile), nil
+}
+
+// UpdateUserProfile patches the caller's profile. Absent fields are left
+// unchanged; present ones are applied even when empty, which is how a field is
+// cleared.
+func (h *Handler) UpdateUserProfile(ctx context.Context, req *usersv1.UpdateUserProfileRequest) (*usersv1.UserProfile, error) {
+	update := ProfileUpdate{
+		DisplayName:        req.DisplayName,
+		Bio:                req.Bio,
+		Pronouns:           req.Pronouns,
+		BirthdayVisibility: req.BirthdayVisibility,
+		ClearBirthday:      req.GetClearBirthday(),
+	}
+	if b := req.GetBirthday(); b != nil {
+		update.Birthday = &Birthday{
+			Month: int(b.GetMonth()),
+			Day:   int(b.GetDay()),
+			Year:  int(b.GetYear()),
+		}
+	}
+	profile, err := h.service.UpdateUserProfile(ctx, update)
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoProfile(profile), nil
+}
+
+// UploadBanner stores the caller's new profile banner and returns its URL. It
+// errors if image_data is empty.
+func (h *Handler) UploadBanner(ctx context.Context, req *usersv1.UploadBannerRequest) (*usersv1.UploadBannerResponse, error) {
+	url, err := h.service.UploadBanner(ctx, req.GetImageData(), req.GetFilename())
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return &usersv1.UploadBannerResponse{BannerUrl: url}, nil
+}
+
+// DeleteBanner removes the caller's profile banner.
+func (h *Handler) DeleteBanner(ctx context.Context, req *usersv1.DeleteBannerRequest) (*usersv1.DeleteBannerResponse, error) {
+	if err := h.service.DeleteBanner(ctx); err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return &usersv1.DeleteBannerResponse{}, nil
+}
+
+// SetCustomStatus sets the caller's custom status line.
+func (h *Handler) SetCustomStatus(ctx context.Context, req *usersv1.SetCustomStatusRequest) (*usersv1.CustomStatus, error) {
+	var expiresAt *time.Time
+	if ts := req.GetExpiresAt(); ts != nil {
+		t := ts.AsTime()
+		expiresAt = &t
+	}
+	status, err := h.service.SetCustomStatus(ctx, req.GetText(), req.GetEmoji(), expiresAt)
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoCustomStatus(status), nil
+}
+
+// ClearCustomStatus removes the caller's custom status line.
+func (h *Handler) ClearCustomStatus(ctx context.Context, req *usersv1.ClearCustomStatusRequest) (*usersv1.ClearCustomStatusResponse, error) {
+	if err := h.service.ClearCustomStatus(ctx); err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return &usersv1.ClearCustomStatusResponse{}, nil
+}
+
+// ListConnections returns a user's linked external accounts; hidden ones are
+// included only when the caller is the owner.
+func (h *Handler) ListConnections(ctx context.Context, req *usersv1.ListConnectionsRequest) (*usersv1.ListConnectionsResponse, error) {
+	if req.GetUserId() == "" {
+		return nil, errors.ToGRPCError(errors.BadRequest("user_id is required"))
+	}
+	connections, err := h.service.ListConnections(ctx, req.GetUserId())
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return &usersv1.ListConnectionsResponse{Connections: toProtoConnections(connections)}, nil
+}
+
+// AddConnection links an external account to the caller's profile.
+func (h *Handler) AddConnection(ctx context.Context, req *usersv1.AddConnectionRequest) (*usersv1.UserConnection, error) {
+	conn, err := h.service.AddConnection(ctx, &Connection{
+		Provider:    req.GetProvider(),
+		ExternalID:  req.GetExternalId(),
+		DisplayName: req.GetDisplayName(),
+		ProfileURL:  req.GetProfileUrl(),
+		Visible:     req.GetVisible(),
+	})
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoConnection(conn), nil
+}
+
+// UpdateConnection patches one of the caller's connections; absent fields are
+// left unchanged.
+func (h *Handler) UpdateConnection(ctx context.Context, req *usersv1.UpdateConnectionRequest) (*usersv1.UserConnection, error) {
+	if req.GetConnectionId() == "" {
+		return nil, errors.ToGRPCError(errors.BadRequest("connection_id is required"))
+	}
+	conn, err := h.service.UpdateConnection(ctx, req.GetConnectionId(), req.Visible, req.DisplayName, req.ProfileUrl)
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoConnection(conn), nil
+}
+
+// DeleteConnection unlinks one of the caller's external accounts.
+func (h *Handler) DeleteConnection(ctx context.Context, req *usersv1.DeleteConnectionRequest) (*usersv1.DeleteConnectionResponse, error) {
+	if req.GetConnectionId() == "" {
+		return nil, errors.ToGRPCError(errors.BadRequest("connection_id is required"))
+	}
+	if err := h.service.DeleteConnection(ctx, req.GetConnectionId()); err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return &usersv1.DeleteConnectionResponse{}, nil
+}
+
+// toProtoProfile maps an already-filtered domain Profile to its protobuf form.
+//
+// It performs no visibility decisions of its own: Profile arrives with hidden
+// fields already removed (see Service.GetProfile), so this is a pure translation.
+// Keeping the two apart is what makes the filtering auditable in one place rather
+// than spread across a mapping function that also has to be read for policy.
+func toProtoProfile(p *Profile) *usersv1.UserProfile {
+	if p == nil || p.User == nil {
+		return &usersv1.UserProfile{}
+	}
+	u := p.User
+	out := &usersv1.UserProfile{
+		UserId:             u.ID.String(),
+		Handle:             u.Handle,
+		DisplayName:        u.DisplayName,
+		AvatarUrl:          u.AvatarURL,
+		AvatarThumbnailUrl: u.AvatarThumbnailURL,
+		BannerUrl:          u.BannerURL,
+		Bio:                u.Bio,
+		Pronouns:           u.Pronouns,
+		BirthdayVisibility: p.BirthdayVisibility,
+		Status:             u.Status,
+		StatusPreference:   u.StatusPreference,
+		CreatedAt:          timestamppb.New(u.CreatedAt),
+		Connections:        toProtoConnections(p.Connections),
+	}
+	if p.Birthday != nil {
+		out.Birthday = &usersv1.Birthday{
+			Month: int32(p.Birthday.Month),
+			Day:   int32(p.Birthday.Day),
+			Year:  int32(p.Birthday.Year),
+		}
+	}
+	if p.CustomStatus != nil {
+		out.CustomStatus = toProtoCustomStatus(p.CustomStatus)
+	}
+	return out
+}
+
+// toProtoCustomStatus maps a domain CustomStatus to protobuf, leaving expires_at
+// unset when the status does not expire.
+func toProtoCustomStatus(c *CustomStatus) *usersv1.CustomStatus {
+	if c == nil {
+		return &usersv1.CustomStatus{}
+	}
+	out := &usersv1.CustomStatus{Text: c.Text, Emoji: c.Emoji}
+	if c.ExpiresAt != nil {
+		out.ExpiresAt = timestamppb.New(*c.ExpiresAt)
+	}
+	return out
+}
+
+// toProtoConnection maps a domain Connection to protobuf.
+func toProtoConnection(c *Connection) *usersv1.UserConnection {
+	if c == nil {
+		return &usersv1.UserConnection{}
+	}
+	return &usersv1.UserConnection{
+		Id:          c.ID.String(),
+		Provider:    c.Provider,
+		ExternalId:  c.ExternalID,
+		DisplayName: c.DisplayName,
+		ProfileUrl:  c.ProfileURL,
+		Verified:    c.Verified,
+		Visible:     c.Visible,
+		CreatedAt:   timestamppb.New(c.CreatedAt),
+	}
+}
+
+// toProtoConnections maps a slice of connections, returning an empty (non-nil)
+// slice so a client sees [] rather than null.
+func toProtoConnections(in []*Connection) []*usersv1.UserConnection {
+	out := make([]*usersv1.UserConnection, 0, len(in))
+	for _, c := range in {
+		out = append(out, toProtoConnection(c))
+	}
+	return out
 }
 
 // toProtoUser maps a domain User to its protobuf representation, omitting bio when empty.

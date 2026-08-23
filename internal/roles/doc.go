@@ -1,7 +1,9 @@
 // Package roles administers a guild's role hierarchy and its per-channel
 // permission overwrites. It is the only write path into guild_roles,
 // role_members and channel_overwrites; internal/perms owns the storage and the
-// read path, and internal/permissions owns the bit algebra.
+// read path, and internal/permissions owns the bit algebra. It additionally owns
+// reaction_role_bindings, which is a configuration of role grants and therefore
+// governed by exactly the same rules.
 //
 // # The hierarchy is the security core
 //
@@ -46,6 +48,42 @@
 // exactly the escalation while leaving the harmless edits alone. The same delta
 // form applies to overwrites, where clearing a deny grants just as effectively
 // as setting an allow.
+//
+// # Delegated grants
+//
+// Three mechanisms hand roles out with no authenticated caller: a guild's
+// auto-roles fire when an invite is accepted, its screening role when the joiner
+// agrees to the rules, and a reaction role when anybody adds an emoji. None of
+// those requests carries authority to grant anything, so the authority is
+// borrowed from the administrator recorded in the configuration's configured_by
+// column, and Service.AuthorizeRoleGrant re-derives it EVERY time (see grant.go):
+//
+//	Configure / grant R   configurer holds ManageRoles, R.position < their rank,
+//	                      R.permissions &^ theirPerms == 0, !R.is_default,
+//	                      !R.managed
+//
+// Two of those clauses are the escalation defence and are easy to get wrong.
+//
+// The check runs at CONFIGURATION time and again at GRANT time. The second is
+// not redundant: an administrator can be demoted, stripped of ManageRoles or
+// removed from the guild between the two, and a configuration must not outlive
+// the standing that justified it. A deleted configurer (configured_by is ON
+// DELETE SET NULL) fails closed.
+//
+// The permission clause is the ABSOLUTE form, unlike UpdateRole's delta form.
+// Role position and role power are independent — a role at position 1 may
+// legitimately carry Administrator — so the hierarchy check alone would let a
+// mid-ranked moderator wire that role to an emoji and hand Administrator to
+// anyone who reacts. Requiring the configurer to already hold every bit the role
+// carries closes it and costs nothing legitimate.
+//
+// Reaction roles come in three modes (toggle, verify, pick_one) and dispatch
+// through ReactionRoleService.OnReactionAdded/OnReactionRemoved, which
+// internal/chat calls after a reaction has committed. Those entry points take
+// the reacting user explicitly rather than reading the context identity, because
+// the context identity is the reacting member and the authority is the
+// configuring administrator — reading it implicitly would be reading the wrong
+// one.
 //
 // # Cache invalidation is part of the security boundary
 //

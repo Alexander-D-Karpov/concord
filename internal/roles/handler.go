@@ -2,6 +2,7 @@ package roles
 
 import (
 	"context"
+	"strconv"
 
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
 	rolesv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/roles/v1"
@@ -17,12 +18,19 @@ import (
 // service, where it can be tested without gRPC.
 type Handler struct {
 	rolesv1.UnimplementedRolesServiceServer
-	service *Service
+	service   *Service
+	reactions *ReactionRoleService
 }
 
 // NewHandler constructs the RolesService handler.
+//
+// It builds its own ReactionRoleService rather than taking one, so that adding
+// the reaction-role RPCs costs the composition root no new wiring. That is safe
+// because the type holds no state of its own — it is a view over the Service
+// passed here — and the composition root is free to construct another for the
+// chat reaction hook.
 func NewHandler(service *Service) *Handler {
-	return &Handler{service: service}
+	return &Handler{service: service, reactions: NewReactionRoleService(service)}
 }
 
 // Handler implements the full generated service interface. The assertion lives
@@ -178,6 +186,75 @@ func (h *Handler) ListPermissionDefinitions(
 		}
 	}
 	return &rolesv1.ListPermissionDefinitionsResponse{Permissions: out}, nil
+}
+
+// ConfigureReactionRole handles the ConfigureReactionRole RPC.
+func (h *Handler) ConfigureReactionRole(
+	ctx context.Context,
+	req *rolesv1.ConfigureReactionRoleRequest,
+) (*rolesv1.ReactionRoleBinding, error) {
+	b, err := h.reactions.ConfigureReactionRole(
+		ctx,
+		req.GetChannelId(),
+		req.GetMessageId(),
+		req.GetEmoji(),
+		req.GetRoleId(),
+		req.GetMode(),
+		req.GetGroupKey(),
+	)
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return toProtoBinding(b), nil
+}
+
+// DeleteReactionRole handles the DeleteReactionRole RPC.
+func (h *Handler) DeleteReactionRole(
+	ctx context.Context,
+	req *rolesv1.DeleteReactionRoleRequest,
+) (*rolesv1.EmptyResponse, error) {
+	if err := h.reactions.DeleteReactionRole(ctx, req.GetBindingId()); err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+	return &rolesv1.EmptyResponse{}, nil
+}
+
+// ListReactionRoles handles the ListReactionRoles RPC.
+func (h *Handler) ListReactionRoles(
+	ctx context.Context,
+	req *rolesv1.ListReactionRolesRequest,
+) (*rolesv1.ListReactionRolesResponse, error) {
+	bindings, err := h.reactions.ListReactionRoles(ctx, req.GetGuildId())
+	if err != nil {
+		return nil, errors.ToGRPCError(err)
+	}
+
+	out := make([]*rolesv1.ReactionRoleBinding, len(bindings))
+	for i := range bindings {
+		out[i] = toProtoBinding(&bindings[i])
+	}
+	return &rolesv1.ListReactionRolesResponse{Bindings: out}, nil
+}
+
+// toProtoBinding converts a reaction-role binding to the wire message. The
+// message id goes out as a decimal string for the same reason a permission
+// bitfield does: it is 64 bits wide and a JSON number would lose precision.
+func toProtoBinding(b *ReactionRoleBinding) *rolesv1.ReactionRoleBinding {
+	out := &rolesv1.ReactionRoleBinding{
+		Id:        b.ID.String(),
+		GuildId:   b.GuildID.String(),
+		ChannelId: b.ChannelID.String(),
+		MessageId: strconv.FormatInt(b.MessageID, 10),
+		Emoji:     b.Emoji,
+		RoleId:    b.RoleID.String(),
+		Mode:      b.Mode,
+		GroupKey:  b.GroupKey,
+		CreatedAt: timestamppb.New(b.CreatedAt),
+	}
+	if b.ConfiguredBy != nil {
+		out.ConfiguredBy = b.ConfiguredBy.String()
+	}
+	return out
 }
 
 // toProtoRole converts a stored role to the wire message. The bitfield goes out

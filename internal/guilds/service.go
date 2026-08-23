@@ -33,6 +33,13 @@ type Service struct {
 	audit AuditLogger
 	voice VoiceEvictor
 	perms perms.Checker
+
+	// The two onboarding collaborators (see onboarding.go). roleAuth is nil until
+	// SetRoleAuthority is called, which refuses every auto-role and screening
+	// grant rather than performing one unchecked; welcome is nil until
+	// SetWelcomeSender is called, which silently sends no welcome messages.
+	roleAuth RoleAuthority
+	welcome  WelcomeSender
 }
 
 // NewService assembles the guilds Service; a nil aside disables list caching and
@@ -686,6 +693,11 @@ func (s *Service) AddMember(ctx context.Context, guildID, userID uuid.UUID) erro
 		},
 	}))
 
+	// The guild's arrival flow — auto-roles and the welcome message — runs last
+	// and never fails the join: the membership row has committed and MemberJoined
+	// has gone out, so there is nothing left to roll back. See applyOnboarding.
+	s.applyOnboarding(ctx, guildID, userID)
+
 	return nil
 }
 
@@ -1079,7 +1091,6 @@ func (s *Service) UpdateGuildSettings(ctx context.Context, guildID string, setti
 	// only that "someone changed the settings" would not let a reader reconstruct
 	// what changed.
 	s.auditGuildAction(ctx, cc.guild.ID, cc.member.UserID, AuditGuildSettingsUpdate, map[string]interface{}{
-		"require_approval":      settings.RequireApproval,
 		"member_cap":            settings.MemberCap,
 		"retention_days":        settings.RetentionDays,
 		"link_previews_enabled": settings.LinkPreviewsEnabled,

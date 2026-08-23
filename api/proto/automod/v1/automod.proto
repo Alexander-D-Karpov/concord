@@ -1,0 +1,357 @@
+syntax = "proto3";
+
+package concord.automod.v1;
+
+option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/automod/v1;automodv1";
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+
+// AutoModTrigger mirrors automod_rules.trigger_kind (migration 040). The numeric
+// values are stored, so they may never be renumbered.
+enum AutoModTrigger {
+  AUTOMOD_TRIGGER_UNSPECIFIED = 0;
+  // Literal words and phrases with `*` (any run of non-space characters) and
+  // `?` (one character). Plain terms are matched at word boundaries, so "ass"
+  // does not match inside "assassin"; wildcard terms are not, which is what the
+  // rule's allow_terms are for.
+  AUTOMOD_TRIGGER_KEYWORD = 1;
+  // Raw RE2 patterns. More powerful and much easier to get wrong; prefer
+  // KEYWORD unless the pattern genuinely needs it.
+  AUTOMOD_TRIGGER_REGEX = 2;
+  // URL host filtering. `terms` are denied domains, `allow_terms` (when
+  // non-empty) restrict the message to those domains only. A domain matches its
+  // subdomains.
+  AUTOMOD_TRIGGER_LINK = 3;
+  // More than `mention_limit` DISTINCT mentions in one message. Distinct, not
+  // total: repetition is what the spam triggers are for, and this exists to
+  // catch one message that reaches many different people.
+  AUTOMOD_TRIGGER_MENTION_SPAM = 4;
+  // The same content posted `threshold` times within `window_secs`.
+  AUTOMOD_TRIGGER_SPAM_REPEAT = 5;
+  // `threshold` messages from one author within `window_secs`, regardless of
+  // content.
+  AUTOMOD_TRIGGER_SPAM_RATE = 6;
+}
+
+// AutoModAction is a single action bit. Actions compose, so a rule carries a
+// repeated field of these rather than one value.
+enum AutoModAction {
+  AUTOMOD_ACTION_UNSPECIFIED = 0;
+  // Record the hit and do nothing else. The trial-run action: turn a new rule
+  // on with LOG only, watch the audit trail, and promote it once it has stopped
+  // catching innocents.
+  AUTOMOD_ACTION_LOG = 1;
+  // File the message into the guild's review queue.
+  AUTOMOD_ACTION_FLAG = 2;
+  // Reject the send. The author is told which rule blocked them, never which
+  // pattern matched -- echoing the pattern would turn the send endpoint into an
+  // oracle for reversing the guild's whole word list.
+  AUTOMOD_ACTION_BLOCK = 3;
+  // Time the author out for the rule's timeout_seconds, through the same
+  // mechanism the manual TimeoutMember RPC uses. Never applied to the guild
+  // owner, who the rest of the system treats as un-actionable by moderation.
+  AUTOMOD_ACTION_TIMEOUT = 4;
+}
+
+// AutoModRule is one configured rule. Which payload fields are meaningful depends
+// on `trigger`; the server rejects a combination that does not make sense rather
+// than silently ignoring the extra fields.
+message AutoModRule {
+  string id = 1;
+  string guild_id = 2;
+  string name = 3;
+  bool enabled = 4;
+  AutoModTrigger trigger = 5;
+  repeated AutoModAction actions = 6;
+
+  // KEYWORD/REGEX: the patterns. LINK: denied domains. At most 200 entries, each
+  // at most 100 characters (256 for a raw regex).
+  repeated string terms = 7;
+  // KEYWORD: spans that suppress a hit falling inside them -- the guard against
+  // blocking "assassin" because of "ass". LINK: when non-empty, switches the
+  // rule to allow-list mode.
+  repeated string allow_terms = 8;
+
+  int32 mention_limit = 9;
+  int32 threshold = 10;
+  int32 window_seconds = 11;
+  int32 timeout_seconds = 12;
+
+  // Holding any listed role, or posting in any listed channel, exempts a member
+  // from this rule. There is deliberately no implicit exemption for
+  // administrators: an invisible one means a compromised admin account bypasses
+  // every filter and nothing shows that it does.
+  repeated string exempt_role_ids = 13;
+  repeated string exempt_channel_ids = 14;
+
+  string created_by = 15;
+  google.protobuf.Timestamp created_at = 16;
+  google.protobuf.Timestamp updated_at = 17;
+}
+
+// AutoModConfig is a guild's automod configuration.
+message AutoModConfig {
+  string guild_id = 1;
+  // Master switch. Turning it off stops evaluation without deleting the rules.
+  bool enabled = 2;
+
+  // Anti-raid. Off by default, because a join-velocity threshold that is wrong
+  // for a guild's size is worse than no detector at all.
+  bool raid_enabled = 3;
+  int32 raid_join_window_seconds = 4;   // 10..3600
+  int32 raid_join_threshold = 5;        // >= 2
+  // When non-zero, only accounts younger than this count toward the threshold.
+  int32 raid_min_account_age_hours = 6; // 0..8760
+  // How long an automatically engaged lockdown lasts. 0 means it holds until a
+  // moderator releases it.
+  int32 raid_lockdown_seconds = 7;      // 0..86400
+  // Whether joiners arriving during a lockdown are admitted and queued for
+  // review (true) or simply not queued (false). Either way the join itself
+  // succeeds -- refusing it loses the person with no way to appeal.
+  bool raid_queue_joins = 8;
+
+  // Monotonic per-guild counter bumped by every config or rule write. Clients
+  // may use it to tell whether a change they made has landed.
+  int64 version = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+// AutoModFlag is one entry in a guild's review queue.
+message AutoModFlag {
+  string id = 1;
+  string guild_id = 2;
+  string channel_id = 3;
+  // Empty once the rule that raised the flag has been deleted; rule_name is
+  // stored on the flag so it stays reviewable regardless.
+  string rule_id = 4;
+  string rule_name = 5;
+  string author_id = 6;
+  // Unset when the same rule also blocked the send, because a blocked message is
+  // never persisted and there is nothing to point at. content_excerpt is then the
+  // only surviving evidence.
+  google.protobuf.Int64Value message_id = 7;
+  string content_excerpt = 8;
+  string matched = 9;
+  repeated AutoModAction actions = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp resolved_at = 12;
+  string resolved_by = 13;
+}
+
+// AutoModLockdown is an engaged anti-raid lockdown. Its absence is the normal
+// state: releasing removes it.
+message AutoModLockdown {
+  string guild_id = 1;
+  google.protobuf.Timestamp engaged_at = 2;
+  // Unset for a lockdown that holds until it is explicitly released.
+  google.protobuf.Timestamp expires_at = 3;
+  // Empty when the raid detector engaged it rather than a person.
+  string engaged_by = 4;
+  string reason = 5;
+  int32 join_count = 6;
+}
+
+// AutoModJoinQueueEntry is one joiner held for moderator review.
+message AutoModJoinQueueEntry {
+  string guild_id = 1;
+  string user_id = 2;
+  google.protobuf.Timestamp queued_at = 3;
+  // The account's age at the moment the detector saw it, snapshotted rather than
+  // recomputed so the entry records what was actually decided on.
+  int64 account_age_seconds = 4;
+  string reason = 5;
+  google.protobuf.Timestamp resolved_at = 6;
+  string resolved_by = 7;
+  // Meaningful only once resolved_at is set.
+  bool approved = 8;
+}
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+message GetConfigRequest { string guild_id = 1; }
+
+// UpdateConfigRequest uses wrappers so an absent field means "leave unchanged"
+// rather than "set to zero" -- without them, a client editing only the master
+// switch would silently reset every raid threshold to an invalid 0.
+message UpdateConfigRequest {
+  string guild_id = 1;
+  google.protobuf.BoolValue enabled = 2;
+  google.protobuf.BoolValue raid_enabled = 3;
+  google.protobuf.Int32Value raid_join_window_seconds = 4;
+  google.protobuf.Int32Value raid_join_threshold = 5;
+  google.protobuf.Int32Value raid_min_account_age_hours = 6;
+  google.protobuf.Int32Value raid_lockdown_seconds = 7;
+  google.protobuf.BoolValue raid_queue_joins = 8;
+}
+
+// ---------------------------------------------------------------------------
+// Rules
+// ---------------------------------------------------------------------------
+
+message ListRulesRequest {
+  string guild_id = 1;
+  // Management UIs want disabled rules; nothing else does.
+  bool include_disabled = 2;
+}
+message ListRulesResponse { repeated AutoModRule rules = 1; }
+
+message CreateRuleRequest {
+  string guild_id = 1;
+  string name = 2;
+  bool enabled = 3;
+  AutoModTrigger trigger = 4;
+  repeated AutoModAction actions = 5;
+  repeated string terms = 6;
+  repeated string allow_terms = 7;
+  int32 mention_limit = 8;
+  int32 threshold = 9;
+  int32 window_seconds = 10;
+  int32 timeout_seconds = 11;
+  repeated string exempt_role_ids = 12;
+  repeated string exempt_channel_ids = 13;
+}
+
+// UpdateRuleRequest is a full replacement of the rule's mutable fields, not a
+// patch. A rule is small, its fields are interdependent (the meaningful ones
+// depend on `trigger`), and a partial update of an interdependent set is how a
+// rule ends up in a state its own trigger does not accept.
+message UpdateRuleRequest {
+  string guild_id = 1;
+  string rule_id = 2;
+  string name = 3;
+  bool enabled = 4;
+  AutoModTrigger trigger = 5;
+  repeated AutoModAction actions = 6;
+  repeated string terms = 7;
+  repeated string allow_terms = 8;
+  int32 mention_limit = 9;
+  int32 threshold = 10;
+  int32 window_seconds = 11;
+  int32 timeout_seconds = 12;
+  repeated string exempt_role_ids = 13;
+  repeated string exempt_channel_ids = 14;
+}
+
+message DeleteRuleRequest {
+  string guild_id = 1;
+  string rule_id = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Flags
+// ---------------------------------------------------------------------------
+
+message ListFlagsRequest {
+  string guild_id = 1;
+  // Default true at the server: a review queue means the unresolved entries.
+  google.protobuf.BoolValue open_only = 2;
+  int32 limit = 3;   // default 50, capped at 200
+  int32 offset = 4;
+}
+message ListFlagsResponse { repeated AutoModFlag flags = 1; }
+
+message ResolveFlagRequest {
+  string guild_id = 1;
+  string flag_id = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Anti-raid
+// ---------------------------------------------------------------------------
+
+message GetLockdownRequest { string guild_id = 1; }
+
+// GetLockdownResponse reports engaged=false rather than NOT_FOUND, because "no
+// lockdown" is the normal state and a status code is the wrong way to say so.
+message GetLockdownResponse {
+  bool engaged = 1;
+  AutoModLockdown lockdown = 2;
+}
+
+message EngageLockdownRequest {
+  string guild_id = 1;
+  // 0 means the lockdown holds until it is released. That is the default for a
+  // MANUAL lockdown -- a person decided and the same person can undo it --
+  // whereas an automatic one defaults to the configured duration and releases
+  // itself.
+  int32 duration_seconds = 2;
+  string reason = 3;
+}
+
+message ReleaseLockdownRequest { string guild_id = 1; }
+
+message ListJoinQueueRequest {
+  string guild_id = 1;
+  google.protobuf.BoolValue open_only = 2;
+  int32 limit = 3;
+  int32 offset = 4;
+}
+message ListJoinQueueResponse { repeated AutoModJoinQueueEntry entries = 1; }
+
+// ResolveJoinRequest records a decision about a queued joiner and nothing else.
+// Removing a rejected member is a kick or a ban, which have their own
+// permissions and their own audit entries; doing it from here would let
+// MANAGE_GUILD alone remove members through a review screen.
+message ResolveJoinRequest {
+  string guild_id = 1;
+  string user_id = 2;
+  bool approved = 3;
+}
+
+message EmptyResponse {}
+
+// AutoModService configures and reviews a guild's automatic moderation.
+//
+// Every RPC here requires MANAGE_GUILD, the read-only ones included. A flag
+// carries an excerpt of a message from any channel in the guild, so gating the
+// review queue on a channel-scoped permission would let a moderator trusted with
+// one channel read filtered content out of every other one.
+service AutoModService {
+  rpc GetConfig(GetConfigRequest) returns (AutoModConfig) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/automod/config" };
+  }
+  rpc UpdateConfig(UpdateConfigRequest) returns (AutoModConfig) {
+    option (google.api.http) = { patch: "/v1/guilds/{guild_id}/automod/config" body: "*" };
+  }
+
+  rpc ListRules(ListRulesRequest) returns (ListRulesResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/automod/rules" };
+  }
+  rpc CreateRule(CreateRuleRequest) returns (AutoModRule) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/automod/rules" body: "*" };
+  }
+  rpc UpdateRule(UpdateRuleRequest) returns (AutoModRule) {
+    option (google.api.http) = { put: "/v1/guilds/{guild_id}/automod/rules/{rule_id}" body: "*" };
+  }
+  rpc DeleteRule(DeleteRuleRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/guilds/{guild_id}/automod/rules/{rule_id}" };
+  }
+
+  rpc ListFlags(ListFlagsRequest) returns (ListFlagsResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/automod/flags" };
+  }
+  rpc ResolveFlag(ResolveFlagRequest) returns (EmptyResponse) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/automod/flags/{flag_id}/resolve" body: "*" };
+  }
+
+  rpc GetLockdown(GetLockdownRequest) returns (GetLockdownResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/automod/lockdown" };
+  }
+  rpc EngageLockdown(EngageLockdownRequest) returns (AutoModLockdown) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/automod/lockdown" body: "*" };
+  }
+  rpc ReleaseLockdown(ReleaseLockdownRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/guilds/{guild_id}/automod/lockdown" };
+  }
+
+  rpc ListJoinQueue(ListJoinQueueRequest) returns (ListJoinQueueResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/automod/join-queue" };
+  }
+  rpc ResolveJoin(ResolveJoinRequest) returns (EmptyResponse) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/automod/join-queue/{user_id}/resolve" body: "*" };
+  }
+}
