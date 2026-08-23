@@ -8,6 +8,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/Alexander-D-Karpov/concord/internal/perms"
+	"github.com/Alexander-D-Karpov/concord/internal/social/blocks"
 	"github.com/Alexander-D-Karpov/concord/internal/voiceassign"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -183,4 +184,21 @@ func (e *guildVoiceEvictor) EvictFromGuildVoice(ctx context.Context, guildID, us
 				zap.String("channel_id", channelID), zap.Error(err))
 		}
 	}
+}
+
+// everyonePingsPerMinute caps how often one guild may fire an @everyone/@here.
+// It is a blast-radius guard, not a fairness knob: the permission gate decides
+// who may ping, this decides how often the resulting fan-out can run.
+const everyonePingsPerMinute = 5
+
+// blockCheckerAdapter adapts blocks.Service to push.BlockChecker.
+//
+// The two agree on semantics -- both mean "either party has blocked the other" --
+// but push declares its own one-method interface so it does not depend on the
+// social packages. This is the seam.
+type blockCheckerAdapter struct{ svc *blocks.Service }
+
+// IsBlockedEither reports whether a blocks b or b blocks a.
+func (b blockCheckerAdapter) IsBlockedEither(ctx context.Context, a, other uuid.UUID) (bool, error) {
+	return b.svc.IsBlocked(ctx, a, other)
 }

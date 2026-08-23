@@ -371,6 +371,10 @@ func run() error {
 		pushDispatcher := push.NewDispatcher(pushRepo, senders, logger)
 		pushDispatcher.Start(ctx)
 		pushNotifier := push.NewNotifier(push.NewMuteChecker(featuresRepo), pushDispatcher, logger)
+		// A blocked user must not be notified, and a broad ping must be throttled;
+		// without these the fan-out silently ignores both.
+		pushNotifier.SetBlockChecker(blockCheckerAdapter{blocksService})
+		pushNotifier.SetEveryoneLimiter(push.NewLocalEveryoneLimiter(everyonePingsPerMinute))
 		chatService.SetPusher(pushNotifier)
 		dmService.SetPusher(pushNotifier)
 		logger.Info("push notifications enabled", zap.Int("providers", len(senders)))

@@ -19,6 +19,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/messaging/slowmode"
 	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/Alexander-D-Karpov/concord/internal/perms"
+	"github.com/Alexander-D-Karpov/concord/internal/push"
 	"github.com/Alexander-D-Karpov/concord/internal/social/blocks"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -27,7 +28,13 @@ import (
 
 // MessagePusher notifies a room member of a new message (nil-safe; injected).
 type MessagePusher interface {
-	PushRoomMessage(ctx context.Context, userID, roomID uuid.UUID, messageID int64, senderID uuid.UUID)
+	// NotifyRoomMessage computes the notify set for one room message in a single
+	// query and returns the recipients it pushed to.
+	//
+	// Returning the set is the point: the stream fan-out below must address
+	// exactly the same people. Deciding twice -- once for push, once for events --
+	// lets a blocked or muted user still receive the stream event.
+	NotifyRoomMessage(ctx context.Context, m push.RoomMessage) []uuid.UUID
 }
 
 // Service holds the room-messaging business logic: it enforces membership and
@@ -335,6 +342,23 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 		}
 	}
 
+	// One decision for the whole channel, computed before the fan-out below: an
+	// @everyone in a large guild used to mean a query per recipient, and deciding
+	// separately for push and for stream events let a blocked or muted user still
+	// receive the event.
+	var notified []uuid.UUID
+	if s.push != nil {
+		notified = s.push.NotifyRoomMessage(ctx, push.RoomMessage{
+			ChannelID: roomUUID,
+			MessageID: msg.ID,
+			AuthorID:  authorUUID,
+			Everyone:  mentionResult.Everyone,
+			Here:      mentionResult.Here,
+		})
+	} else {
+		notified = resolved
+	}
+
 	if s.hub != nil {
 		go s.hub.BroadcastToRoom(params.RoomID, &streamv1.ServerEvent{
 			EventId:   uuid.New().String(),
@@ -343,19 +367,8 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 				MessageCreated: &streamv1.MessageCreated{Message: toProtoMessage(msg)},
 			},
 		})
-		if len(resolved) > 0 {
-			s.broadcastMentionNotifications(ctx, msg, resolved, authorUUID)
-		}
-	}
-
-	if s.push != nil {
-		if members, err := s.channels.ListMembers(ctx, roomUUID); err == nil {
-			for _, mem := range members {
-				if mem.UserID == authorUUID {
-					continue
-				}
-				s.push.PushRoomMessage(ctx, mem.UserID, roomUUID, msg.ID, authorUUID)
-			}
+		if len(notified) > 0 {
+			s.broadcastMentionNotifications(ctx, msg, notified, authorUUID)
 		}
 	}
 
