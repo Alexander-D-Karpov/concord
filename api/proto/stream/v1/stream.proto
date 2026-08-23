@@ -8,6 +8,8 @@ import "google/protobuf/timestamp.proto";
 import "common/v1/types.proto";
 import "friends/v1/friends.proto";
 import "dm/v1/dm.proto";
+import "calendar/v1/calendar.proto";
+import "tasks/v1/tasks.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
 message Ack {
@@ -370,6 +372,19 @@ message ServerEvent {
     FriendRemoved friend_removed = 72;
     UserBlocked user_blocked = 73;
     UserUnblocked user_unblocked = 74;
+    concord.tasks.v1.TaskCardCreated task_card_created = 110;
+    concord.tasks.v1.TaskCardUpdated task_card_updated = 111;
+    concord.tasks.v1.TaskCardMoved task_card_moved = 112;
+    concord.tasks.v1.TaskCardDeleted task_card_deleted = 113;
+    concord.tasks.v1.TaskColumnsUpdated task_columns_updated = 114;
+    concord.tasks.v1.TaskBoardUpdated task_board_updated = 115;
+    concord.tasks.v1.TaskBoardDeleted task_board_deleted = 116;
+    concord.calendar.v1.CalendarEventCreated calendar_event_created = 120;
+    concord.calendar.v1.CalendarEventUpdated calendar_event_updated = 121;
+    concord.calendar.v1.CalendarEventDeleted calendar_event_deleted = 122;
+    concord.calendar.v1.CalendarEventRsvpUpdated calendar_event_rsvp_updated = 123;
+    concord.calendar.v1.CalendarOccurrenceUpdated calendar_occurrence_updated = 124;
+    concord.calendar.v1.CalendarEventReminder calendar_event_reminder = 125;
     InviteCreated invite_created = 80;
     InviteRevoked invite_revoked = 81;
     TypingStarted typing_started = 90;

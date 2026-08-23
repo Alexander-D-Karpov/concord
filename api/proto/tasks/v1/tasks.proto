@@ -1,0 +1,346 @@
+syntax = "proto3";
+
+package concord.tasks.v1;
+
+option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/tasks/v1;tasksv1";
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+
+// TaskPriority mirrors task_cards.priority (migration 038). The numeric values
+// are stored, so they may never be renumbered.
+enum TaskPriority {
+  TASK_PRIORITY_UNSPECIFIED = 0;  // no priority set
+  TASK_PRIORITY_LOW = 1;
+  TASK_PRIORITY_MEDIUM = 2;
+  TASK_PRIORITY_HIGH = 3;
+  TASK_PRIORITY_URGENT = 4;
+}
+
+// TaskBoard is a Kanban board belonging to a guild.
+message TaskBoard {
+  string id = 1;
+  string guild_id = 2;
+  string name = 3;
+  string description = 4;
+  string created_by = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+// TaskColumn is one ordered lane of a board.
+//
+// `rank` is the opaque ordering key. Clients must sort by it as a plain byte
+// string and must not try to interpret or synthesize it: placement is expressed
+// by naming a neighbour (see MoveColumnRequest), and the server owns the values.
+message TaskColumn {
+  string id = 1;
+  string board_id = 2;
+  string name = 3;
+  string rank = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
+// TaskCard is one task. `rank` orders it within its column and carries the same
+// caveat as TaskColumn.rank: sort by it, never invent it.
+message TaskCard {
+  string id = 1;
+  string board_id = 2;
+  string guild_id = 3;
+  string column_id = 4;
+  string rank = 5;
+  string title = 6;
+  string description = 7;
+  TaskPriority priority = 8;
+  google.protobuf.Timestamp due_at = 9;   // unset when the card has no due date
+  repeated string labels = 10;
+  repeated string assignee_ids = 11;      // guild members, ascending by id
+  string created_by = 12;
+  google.protobuf.Timestamp created_at = 13;
+  google.protobuf.Timestamp updated_at = 14;
+}
+
+// ---------------------------------------------------------------------------
+// Boards
+// ---------------------------------------------------------------------------
+
+message CreateBoardRequest {
+  string guild_id = 1;
+  string name = 2;
+  string description = 3;
+}
+
+message GetBoardRequest { string board_id = 1; }
+
+// GetBoardResponse is the whole board in one round trip: clients render columns
+// and cards together, and two calls could observe a card mid-move and drop it.
+// Columns arrive in rank order and cards in (column rank, card rank) order.
+message GetBoardResponse {
+  TaskBoard board = 1;
+  repeated TaskColumn columns = 2;
+  repeated TaskCard cards = 3;
+}
+
+message ListBoardsRequest { string guild_id = 1; }
+message ListBoardsResponse { repeated TaskBoard boards = 1; }
+
+// UpdateBoardRequest uses wrappers so an absent field means "leave unchanged"
+// rather than "set to empty".
+message UpdateBoardRequest {
+  string board_id = 1;
+  google.protobuf.StringValue name = 2;
+  google.protobuf.StringValue description = 3;
+}
+
+message DeleteBoardRequest { string board_id = 1; }
+
+// ---------------------------------------------------------------------------
+// Columns
+// ---------------------------------------------------------------------------
+
+// CreateColumnRequest appends to the end of the board unless after_column_id is
+// present. An empty (but present) after_column_id means "first column".
+message CreateColumnRequest {
+  string board_id = 1;
+  string name = 2;
+  google.protobuf.StringValue after_column_id = 3;
+}
+
+message UpdateColumnRequest {
+  string column_id = 1;
+  google.protobuf.StringValue name = 2;
+}
+
+// MoveColumnRequest places a column immediately after after_column_id. The
+// wrapper is required here — a move has to say where — and an empty string moves
+// the column to the front of the board.
+message MoveColumnRequest {
+  string column_id = 1;
+  google.protobuf.StringValue after_column_id = 2;
+}
+
+// DeleteColumnRequest removes a column.
+//
+// A column holding cards is never deleted implicitly. move_cards_to names the
+// column its cards are appended to first; without it, deleting a non-empty
+// column fails with ALREADY_EXISTS (the conflict code this API uses). Deleting a
+// team's work as a side effect of tidying the board layout is not a recoverable
+// mistake, so it has to be asked for.
+//
+// A board's last column cannot be deleted at all: a board with no columns has
+// nowhere to put a card. Delete the board instead.
+message DeleteColumnRequest {
+  string column_id = 1;
+  google.protobuf.StringValue move_cards_to = 2;
+}
+
+message ListColumnsRequest { string board_id = 1; }
+message ListColumnsResponse { repeated TaskColumn columns = 1; }
+
+// ---------------------------------------------------------------------------
+// Cards
+// ---------------------------------------------------------------------------
+
+// CreateCardRequest appends to the end of the column unless after_card_id is
+// present; an empty (but present) after_card_id puts the card at the top.
+message CreateCardRequest {
+  string column_id = 1;
+  string title = 2;
+  string description = 3;
+  TaskPriority priority = 4;
+  google.protobuf.Timestamp due_at = 5;
+  repeated string labels = 6;
+  repeated string assignee_ids = 7;
+  google.protobuf.StringValue after_card_id = 8;
+}
+
+message GetCardRequest { string card_id = 1; }
+
+// UpdateCardRequest changes card content only; position is MoveCard's job.
+// Wrappers distinguish "leave alone" from "clear": a present-but-empty due_at
+// wrapper is not expressible, so clear_due_at exists for that.
+message UpdateCardRequest {
+  string card_id = 1;
+  google.protobuf.StringValue title = 2;
+  google.protobuf.StringValue description = 3;
+  // Absent leaves the priority alone. TASK_PRIORITY_UNSPECIFIED wrapped in a
+  // present field clears it.
+  google.protobuf.Int32Value priority = 4;
+  google.protobuf.Timestamp due_at = 5;
+  bool clear_due_at = 6;
+  // Absent leaves labels alone; present replaces the whole set, including with
+  // an empty one. The wrapper is a message so that "present and empty" is
+  // distinguishable, which a bare repeated field cannot express.
+  LabelSet labels = 7;
+}
+
+// LabelSet exists purely so UpdateCardRequest can tell "no opinion on labels"
+// from "remove every label".
+message LabelSet { repeated string labels = 1; }
+
+// MoveCardRequest moves a card to to_column_id, immediately after after_card_id.
+// An empty (but present) after_card_id moves it to the top of the column; an
+// absent wrapper appends it to the bottom.
+//
+// Only the anchor is sent. The server derives the following card itself, under
+// the lock that serializes moves into the column, so a client working from a
+// slightly stale board cannot place a card between two cards that are no longer
+// adjacent.
+message MoveCardRequest {
+  string card_id = 1;
+  string to_column_id = 2;
+  google.protobuf.StringValue after_card_id = 3;
+}
+
+message DeleteCardRequest { string card_id = 1; }
+
+// AssignCardRequest adds assignees; it does not replace the set. Every id must
+// name a current member of the card's guild.
+message AssignCardRequest {
+  string card_id = 1;
+  repeated string user_ids = 2;
+}
+
+message UnassignCardRequest {
+  string card_id = 1;
+  repeated string user_ids = 2;
+}
+
+message EmptyResponse {}
+
+// ---------------------------------------------------------------------------
+// Real-time events
+// ---------------------------------------------------------------------------
+//
+// These are the payloads of the task events fanned out over the stream service.
+// They live here rather than in stream/v1 so that this package stays the single
+// definition of a task's wire shape; stream/v1 references them from its
+// ServerEvent oneof.
+
+message TaskCardCreated {
+  string board_id = 1;
+  TaskCard card = 2;
+}
+
+// TaskCardUpdated covers content edits and assignee changes alike: the card is
+// sent whole, so a client never has to merge a partial update into a card it may
+// not have.
+message TaskCardUpdated {
+  string board_id = 1;
+  TaskCard card = 2;
+}
+
+// TaskCardMoved carries from_column_id as well as the moved card, because a
+// client that only learns the destination cannot remove the card from the lane
+// it left without scanning every lane.
+message TaskCardMoved {
+  string board_id = 1;
+  string from_column_id = 2;
+  TaskCard card = 3;
+}
+
+message TaskCardDeleted {
+  string board_id = 1;
+  string column_id = 2;
+  string card_id = 3;
+}
+
+// TaskColumnsUpdated carries the board's whole column list after any structural
+// change — create, rename, move or delete. One authoritative ordering is simpler
+// to apply than a stream of deltas a client has to reconcile, and columns are
+// few, so the extra bytes do not matter. Cards moved out of a deleted column
+// arrive as their own TaskCardMoved events.
+message TaskColumnsUpdated {
+  string board_id = 1;
+  repeated TaskColumn columns = 2;
+}
+
+message TaskBoardUpdated {
+  TaskBoard board = 1;
+}
+
+message TaskBoardDeleted {
+  string guild_id = 1;
+  string board_id = 2;
+}
+
+// TaskEvent is the envelope internal/tasks hands to its EventSink. The stream
+// service unwraps it into its own ServerEvent oneof; nothing sends a TaskEvent
+// on the wire directly.
+message TaskEvent {
+  oneof payload {
+    TaskCardCreated card_created = 1;
+    TaskCardUpdated card_updated = 2;
+    TaskCardMoved card_moved = 3;
+    TaskCardDeleted card_deleted = 4;
+    TaskColumnsUpdated columns_updated = 5;
+    TaskBoardUpdated board_updated = 6;
+    TaskBoardDeleted board_deleted = 7;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+
+// TasksService is the Kanban board API. Every call is guild-scoped and gated by
+// the task permission bits: VIEW_TASKS to read, CREATE_TASKS to add a card,
+// MANAGE_TASKS for board structure and for anyone else's card, ASSIGN_TASKS to
+// put work on another member.
+service TasksService {
+  rpc CreateBoard(CreateBoardRequest) returns (TaskBoard) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/task-boards" body: "*" };
+  }
+  rpc GetBoard(GetBoardRequest) returns (GetBoardResponse) {
+    option (google.api.http) = { get: "/v1/task-boards/{board_id}" };
+  }
+  rpc ListBoards(ListBoardsRequest) returns (ListBoardsResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/task-boards" };
+  }
+  rpc UpdateBoard(UpdateBoardRequest) returns (TaskBoard) {
+    option (google.api.http) = { patch: "/v1/task-boards/{board_id}" body: "*" };
+  }
+  rpc DeleteBoard(DeleteBoardRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/task-boards/{board_id}" };
+  }
+
+  rpc ListColumns(ListColumnsRequest) returns (ListColumnsResponse) {
+    option (google.api.http) = { get: "/v1/task-boards/{board_id}/columns" };
+  }
+  rpc CreateColumn(CreateColumnRequest) returns (TaskColumn) {
+    option (google.api.http) = { post: "/v1/task-boards/{board_id}/columns" body: "*" };
+  }
+  rpc UpdateColumn(UpdateColumnRequest) returns (TaskColumn) {
+    option (google.api.http) = { patch: "/v1/task-columns/{column_id}" body: "*" };
+  }
+  rpc MoveColumn(MoveColumnRequest) returns (TaskColumn) {
+    option (google.api.http) = { post: "/v1/task-columns/{column_id}/move" body: "*" };
+  }
+  rpc DeleteColumn(DeleteColumnRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/task-columns/{column_id}" };
+  }
+
+  rpc CreateCard(CreateCardRequest) returns (TaskCard) {
+    option (google.api.http) = { post: "/v1/task-columns/{column_id}/cards" body: "*" };
+  }
+  rpc GetCard(GetCardRequest) returns (TaskCard) {
+    option (google.api.http) = { get: "/v1/task-cards/{card_id}" };
+  }
+  rpc UpdateCard(UpdateCardRequest) returns (TaskCard) {
+    option (google.api.http) = { patch: "/v1/task-cards/{card_id}" body: "*" };
+  }
+  rpc MoveCard(MoveCardRequest) returns (TaskCard) {
+    option (google.api.http) = { post: "/v1/task-cards/{card_id}/move" body: "*" };
+  }
+  rpc DeleteCard(DeleteCardRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/task-cards/{card_id}" };
+  }
+  rpc AssignCard(AssignCardRequest) returns (TaskCard) {
+    option (google.api.http) = { post: "/v1/task-cards/{card_id}/assignees" body: "*" };
+  }
+  rpc UnassignCard(UnassignCardRequest) returns (TaskCard) {
+    option (google.api.http) = { delete: "/v1/task-cards/{card_id}/assignees" };
+  }
+}

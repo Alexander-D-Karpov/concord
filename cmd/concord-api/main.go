@@ -40,6 +40,7 @@ import (
 
 	adminv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/admin/v1"
 	authv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/auth/v1"
+	calendarv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/calendar/v1"
 	callv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/call/v1"
 	channelsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/channels/v1"
 	chatv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/chat/v1"
@@ -51,6 +52,7 @@ import (
 	registryv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/registry/v1"
 	rolesv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/roles/v1"
 	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
+	tasksv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/tasks/v1"
 	usersv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/users/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/admin"
 	"github.com/Alexander-D-Karpov/concord/internal/audit"
@@ -58,6 +60,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/auth/interceptor"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/jwt"
 	"github.com/Alexander-D-Karpov/concord/internal/auth/oauth"
+	"github.com/Alexander-D-Karpov/concord/internal/calendar"
 	"github.com/Alexander-D-Karpov/concord/internal/call"
 	"github.com/Alexander-D-Karpov/concord/internal/channels"
 	"github.com/Alexander-D-Karpov/concord/internal/chat"
@@ -84,6 +87,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/social/friends"
 	"github.com/Alexander-D-Karpov/concord/internal/storage"
 	"github.com/Alexander-D-Karpov/concord/internal/stream"
+	"github.com/Alexander-D-Karpov/concord/internal/tasks"
 	"github.com/Alexander-D-Karpov/concord/internal/users"
 	"github.com/Alexander-D-Karpov/concord/internal/voiceassign"
 )
@@ -300,6 +304,14 @@ func run() error {
 	invitesService.SetGuildGateway(newGuildGateway(guildsService, guildsRepo, permsService))
 	invitesHandler := invites.NewHandler(invitesService)
 
+	tasksService := tasks.NewService(tasks.NewRepository(database.Pool), taskEventSink{hub: eventsHub})
+	tasksService.SetPermissionChecker(permsService)
+	tasksHandler := tasks.NewHandler(tasksService)
+
+	calendarService := calendar.NewService(calendar.NewRepository(database.Pool), calendarPublisher{eventsHub}, logger)
+	calendarService.SetPermissionChecker(permsService)
+	calendarHandler := calendar.NewHandler(calendarService)
+
 	streamHandler := stream.NewHandler(eventsHub, presenceManager)
 
 	voiceAssignService := voiceassign.NewService(database.Pool, jwtManager, cacheClient, channelsRepo, eventsHub)
@@ -382,6 +394,10 @@ func run() error {
 	// racing the setter would silently take the degraded path.
 	featuresService.SetScheduledSender(newScheduledSender(chatService, dmService))
 	go featuresService.RunScheduler(ctx)
+
+	// Reminder delivery de-dups on a primary key and claims with SKIP LOCKED, so
+	// it is safe to run on every replica.
+	go calendarService.RunReminderWorker(ctx)
 
 	if cfg.Push.Enabled {
 		senders := buildPushSenders(ctx, cfg.Push, logger)
@@ -490,6 +506,8 @@ func run() error {
 	chatv1.RegisterChatServiceServer(grpcServer, chatHandler)
 	invitesv1.RegisterInvitesServiceServer(grpcServer, invitesHandler)
 	rolesv1.RegisterRolesServiceServer(grpcServer, rolesHandler)
+	calendarv1.RegisterCalendarServiceServer(grpcServer, calendarHandler)
+	tasksv1.RegisterTasksServiceServer(grpcServer, tasksHandler)
 	streamv1.RegisterStreamServiceServer(grpcServer, streamHandler)
 	callv1.RegisterCallServiceServer(grpcServer, callHandler)
 	registryv1.RegisterRegistryServiceServer(grpcServer, registryHandler)

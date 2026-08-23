@@ -1,0 +1,410 @@
+syntax = "proto3";
+
+package concord.calendar.v1;
+
+option go_package = "github.com/Alexander-D-Karpov/concord/api/gen/go/calendar/v1;calendarv1";
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+
+// EmptyResponse is the return type of the RPCs that have nothing to say beyond
+// "it worked". Each service package declares its own rather than importing one,
+// matching guilds/v1 and roles/v1.
+message EmptyResponse {}
+
+// RecurrenceFrequency is the unit a recurring event repeats in.
+//
+// There is no HOURLY/MINUTELY and no BYDAY list. Both would be honest RFC 5545
+// features, but they multiply the expansion cases without changing the hard part
+// (see the timezone note on CalendarEvent), and a guild calendar has no use for
+// an event that repeats every 20 minutes forever.
+enum RecurrenceFrequency {
+  // RECURRENCE_FREQUENCY_UNSPECIFIED means the event does not recur.
+  RECURRENCE_FREQUENCY_UNSPECIFIED = 0;
+  RECURRENCE_FREQUENCY_DAILY = 1;
+  RECURRENCE_FREQUENCY_WEEKLY = 2;
+  RECURRENCE_FREQUENCY_MONTHLY = 3;
+}
+
+// RecurrenceRule describes how an event repeats. It is a rule, never a list of
+// materialized dates: the server stores this and expands a bounded window on
+// read, so an event that repeats "every Tuesday forever" is one row.
+//
+// count and until are mutually exclusive; leaving both unset means the series
+// never ends and is only ever seen through the read window.
+message RecurrenceRule {
+  RecurrenceFrequency frequency = 1;
+  // interval is how many frequency units separate occurrences ("every 2 weeks").
+  // Zero is read as 1.
+  int32 interval = 2;
+  // count is the total number of occurrences INCLUDING the first. Zero means
+  // unset.
+  int32 count = 3;
+  // until is the inclusive last instant an occurrence may start at. Unset means
+  // no end.
+  google.protobuf.Timestamp until = 4;
+}
+
+// RsvpStatus is a member's answer to an event invitation.
+enum RsvpStatus {
+  // RSVP_STATUS_UNSPECIFIED means the member has not answered. Sending it to
+  // SetRsvp withdraws an existing answer.
+  RSVP_STATUS_UNSPECIFIED = 0;
+  RSVP_STATUS_GOING = 1;
+  RSVP_STATUS_MAYBE = 2;
+  RSVP_STATUS_NOT_GOING = 3;
+}
+
+// RsvpCounts is the tally of answers for an event, denormalized onto reads so a
+// client can render the header without fetching the full attendee list.
+message RsvpCounts {
+  int32 going = 1;
+  int32 maybe = 2;
+  int32 not_going = 3;
+}
+
+// Rsvp is one member's answer.
+message Rsvp {
+  string event_id = 1;
+  string user_id = 2;
+  RsvpStatus status = 3;
+  google.protobuf.Timestamp updated_at = 4;
+}
+
+// CalendarEvent is the stored series definition — NOT a single dated meeting. For
+// a one-off event the series happens to have exactly one occurrence; for a
+// recurring one, the dates a client displays come from ListEvents' occurrences.
+//
+// # Two clocks, both stored
+//
+// starts_at/ends_at are absolute UTC instants: the anchor (first) occurrence.
+// timezone is the organizer's IANA zone name, and it is NOT redundant with them.
+// An instant alone cannot express "every Monday at 09:00", because 09:00 in
+// Europe/Moscow is a different instant in July than in January wherever DST
+// applies. The server therefore re-derives every later occurrence from the
+// anchor's LOCAL wall-clock time in this zone, so a weekly 09:00 meeting stays at
+// 09:00 across a DST transition and the UTC instant moves instead.
+//
+// Consequence for clients: render an occurrence from its starts_at (a true
+// instant) in whatever zone the viewer prefers. timezone is the organizer's
+// intent, not a display instruction.
+message CalendarEvent {
+  string id = 1;
+  string guild_id = 2;
+  string title = 3;
+  string description = 4;
+  // starts_at is the UTC instant the FIRST occurrence begins.
+  google.protobuf.Timestamp starts_at = 5;
+  // ends_at is the UTC instant the FIRST occurrence ends. Later occurrences keep
+  // the same absolute duration, not the same local end-of-day.
+  google.protobuf.Timestamp ends_at = 6;
+  // timezone is an IANA zone name ("Europe/Moscow"). See the message comment.
+  string timezone = 7;
+  // location is free text. Mutually exclusive with channel_id.
+  string location = 8;
+  // channel_id names a channel (usually voice) the event happens in. Mutually
+  // exclusive with location, and must belong to the same guild.
+  string channel_id = 9;
+  string creator_id = 10;
+  // recurrence is unset (or frequency UNSPECIFIED) for a one-off event.
+  RecurrenceRule recurrence = 11;
+  // reminder_minutes_before lists the lead times a reminder fires at, ahead of
+  // each occurrence's start.
+  repeated int32 reminder_minutes_before = 12;
+  RsvpCounts rsvp_counts = 13;
+  // my_rsvp is the calling user's own answer, so a client needs one request to
+  // render both the tally and the button state.
+  RsvpStatus my_rsvp = 14;
+  google.protobuf.Timestamp created_at = 15;
+  google.protobuf.Timestamp updated_at = 16;
+}
+
+// EventOccurrence is one dated instance of a series, produced by expanding the
+// recurrence rule over a read window. Occurrences are computed, never stored —
+// except for the overrides in EventException, which are folded in here.
+message EventOccurrence {
+  string event_id = 1;
+  // occurrence_id is the RECURRENCE-ID: the Unix-millisecond UTC instant this
+  // occurrence would start at from the rule ALONE, before any exception moved
+  // it. It is the stable handle for addressing a single occurrence, which is why
+  // it is milliseconds and not an RFC 3339 string — it has to survive a URL path
+  // segment, and a timestamp with colons in it does not.
+  int64 occurrence_id = 2;
+  // starts_at/ends_at are the EFFECTIVE instants after any exception override.
+  google.protobuf.Timestamp starts_at = 3;
+  google.protobuf.Timestamp ends_at = 4;
+  // local_starts_at is starts_at rendered in the event's own timezone
+  // (RFC 3339 with offset). It is included so the organizer's intended wall
+  // clock is visible without the client having to carry a tz database.
+  string local_starts_at = 5;
+  string timezone = 6;
+  // title/description/location/channel_id are the effective values: the series'
+  // values unless this occurrence overrides them.
+  string title = 7;
+  string description = 8;
+  string location = 9;
+  string channel_id = 10;
+  // overridden is true when an exception row applies to this occurrence.
+  bool overridden = 11;
+}
+
+// EventException is a per-occurrence override or cancellation of one instance of
+// a series. It exists so "next week's standup is at 10:00 instead" does not
+// require materializing the whole series or splitting it into two.
+message EventException {
+  string event_id = 1;
+  int64 occurrence_id = 2;
+  bool cancelled = 3;
+  google.protobuf.Timestamp starts_at = 4;
+  google.protobuf.Timestamp ends_at = 5;
+  string title = 6;
+  string description = 7;
+  string location = 8;
+  string channel_id = 9;
+}
+
+message CreateEventRequest {
+  string guild_id = 1;
+  string title = 2;
+  string description = 3;
+  google.protobuf.Timestamp starts_at = 4;
+  google.protobuf.Timestamp ends_at = 5;
+  // timezone is required: the server will not guess the organizer's intent, and
+  // a recurring event cannot be expanded without it.
+  string timezone = 6;
+  string location = 7;
+  string channel_id = 8;
+  RecurrenceRule recurrence = 9;
+  repeated int32 reminder_minutes_before = 10;
+}
+
+message GetEventRequest {
+  string guild_id = 1;
+  string event_id = 2;
+}
+
+// UpdateEventRequest patches a series. Absent wrappers leave a field unchanged;
+// a present-but-empty string clears the field.
+//
+// Changing starts_at or timezone re-bases every occurrence_id in the series, so
+// the server drops the series' exceptions in the same transaction rather than
+// leaving rows that name occurrences which no longer exist.
+message UpdateEventRequest {
+  string guild_id = 1;
+  string event_id = 2;
+  google.protobuf.StringValue title = 3;
+  google.protobuf.StringValue description = 4;
+  google.protobuf.Timestamp starts_at = 5;
+  google.protobuf.Timestamp ends_at = 6;
+  google.protobuf.StringValue timezone = 7;
+  google.protobuf.StringValue location = 8;
+  google.protobuf.StringValue channel_id = 9;
+  // recurrence replaces the whole rule when present. clear_recurrence turns a
+  // recurring event back into a one-off; the two must not both be set.
+  RecurrenceRule recurrence = 10;
+  bool clear_recurrence = 11;
+  // reminder_minutes_before replaces the whole list when replace_reminders is
+  // true, which is how an empty list can mean "no reminders" rather than
+  // "unchanged".
+  repeated int32 reminder_minutes_before = 12;
+  bool replace_reminders = 13;
+}
+
+message DeleteEventRequest {
+  string guild_id = 1;
+  string event_id = 2;
+}
+
+// ListEventsRequest asks for every occurrence in a window. The window is
+// mandatory and bounded: an unbounded query against an infinite series has no
+// answer.
+message ListEventsRequest {
+  string guild_id = 1;
+  // window_start/window_end bound the occurrences returned. Defaults are "now"
+  // and "30 days from now"; the span is clamped to the server's expansion
+  // ceiling.
+  google.protobuf.Timestamp window_start = 2;
+  google.protobuf.Timestamp window_end = 3;
+  // channel_id, when set, restricts the result to events bound to that channel.
+  string channel_id = 4;
+}
+
+message ListEventsResponse {
+  // events carries each matching series exactly once.
+  repeated CalendarEvent events = 1;
+  // occurrences is the expanded, chronologically sorted window. Join to events
+  // on event_id.
+  repeated EventOccurrence occurrences = 2;
+  // truncated is true when the expansion ceiling cut the window short, meaning
+  // more occurrences exist before window_end.
+  bool truncated = 3;
+}
+
+message SetRsvpRequest {
+  string guild_id = 1;
+  string event_id = 2;
+  RsvpStatus status = 3;
+}
+
+message ListRsvpsRequest {
+  string guild_id = 1;
+  string event_id = 2;
+  // status, when set to something other than UNSPECIFIED, filters the list.
+  RsvpStatus status = 3;
+}
+
+message ListRsvpsResponse {
+  repeated Rsvp rsvps = 1;
+  RsvpCounts counts = 2;
+}
+
+// UpdateOccurrenceRequest moves or re-labels a single instance of a series
+// without touching the rule. Absent fields leave the series' value in place for
+// that occurrence.
+message UpdateOccurrenceRequest {
+  string guild_id = 1;
+  string event_id = 2;
+  int64 occurrence_id = 3;
+  google.protobuf.Timestamp starts_at = 4;
+  google.protobuf.Timestamp ends_at = 5;
+  google.protobuf.StringValue title = 6;
+  google.protobuf.StringValue description = 7;
+  google.protobuf.StringValue location = 8;
+  google.protobuf.StringValue channel_id = 9;
+}
+
+message CancelOccurrenceRequest {
+  string guild_id = 1;
+  string event_id = 2;
+  int64 occurrence_id = 3;
+}
+
+// RestoreOccurrenceRequest deletes the exception row for one occurrence, undoing
+// both a cancellation and a move.
+message RestoreOccurrenceRequest {
+  string guild_id = 1;
+  string event_id = 2;
+  int64 occurrence_id = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Stream payloads
+//
+// These are defined here rather than in stream/v1 so the calendar package owns
+// the shape of its own events. stream/v1's ServerEvent adds them to its oneof by
+// importing this file; see the ServerEvent field numbers reserved for calendar
+// (120-129).
+// ---------------------------------------------------------------------------
+
+message CalendarEventCreated { CalendarEvent event = 1; }
+
+message CalendarEventUpdated { CalendarEvent event = 1; }
+
+message CalendarEventDeleted {
+  string event_id = 1;
+  string guild_id = 2;
+  string deleted_by = 3;
+}
+
+message CalendarEventRsvpUpdated {
+  string event_id = 1;
+  string guild_id = 2;
+  string user_id = 3;
+  RsvpStatus status = 4;
+  RsvpCounts counts = 5;
+}
+
+// CalendarOccurrenceUpdated reports a single-occurrence override. cancelled is
+// true when the occurrence was removed from the series, in which case
+// occurrence carries only the identifying fields.
+message CalendarOccurrenceUpdated {
+  string event_id = 1;
+  string guild_id = 2;
+  EventOccurrence occurrence = 3;
+  bool cancelled = 4;
+}
+
+// CalendarEventReminder is delivered ahead of an occurrence to the members who
+// asked to attend it. minutes_before identifies WHICH configured reminder fired,
+// so a client that received the 1-day reminder can tell it apart from the
+// 10-minute one.
+message CalendarEventReminder {
+  string event_id = 1;
+  string guild_id = 2;
+  EventOccurrence occurrence = 3;
+  int32 minutes_before = 4;
+  string title = 5;
+}
+
+// CalendarStreamEvent is the envelope the calendar service hands to its
+// Publisher. The composition root translates it into exactly one
+// stream.v1.ServerEvent payload.
+//
+// It exists because internal/calendar must not depend on stream/v1's oneof
+// wrapper types: those are generated as unexported-interface implementations, so
+// a package that builds one has to be edited in lockstep with stream.proto. This
+// envelope keeps the translation in one adapter in the composition root instead.
+message CalendarStreamEvent {
+  oneof payload {
+    CalendarEventCreated calendar_event_created = 1;
+    CalendarEventUpdated calendar_event_updated = 2;
+    CalendarEventDeleted calendar_event_deleted = 3;
+    CalendarEventRsvpUpdated calendar_event_rsvp_updated = 4;
+    CalendarOccurrenceUpdated calendar_occurrence_updated = 5;
+    CalendarEventReminder calendar_event_reminder = 6;
+  }
+}
+
+// CalendarService is the guild calendar: scheduled events, recurrence, RSVPs and
+// reminders.
+//
+// Authorization, enforced entirely in the service layer:
+//   - reading (GetEvent, ListEvents, ListRsvps) requires VIEW_EVENTS
+//   - CreateEvent requires CREATE_EVENTS
+//   - editing or deleting an event requires MANAGE_EVENTS, except that the
+//     event's creator may always edit and delete their own
+//   - SetRsvp requires VIEW_EVENTS: answering an invitation is not a privileged
+//     act, but you must be able to see the event to answer it
+service CalendarService {
+  rpc CreateEvent(CreateEventRequest) returns (CalendarEvent) {
+    option (google.api.http) = { post: "/v1/guilds/{guild_id}/events" body: "*" };
+  }
+  rpc GetEvent(GetEventRequest) returns (CalendarEvent) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/events/{event_id}" };
+  }
+  rpc UpdateEvent(UpdateEventRequest) returns (CalendarEvent) {
+    option (google.api.http) = { patch: "/v1/guilds/{guild_id}/events/{event_id}" body: "*" };
+  }
+  rpc DeleteEvent(DeleteEventRequest) returns (EmptyResponse) {
+    option (google.api.http) = { delete: "/v1/guilds/{guild_id}/events/{event_id}" };
+  }
+  rpc ListEvents(ListEventsRequest) returns (ListEventsResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/events" };
+  }
+
+  rpc SetRsvp(SetRsvpRequest) returns (CalendarEvent) {
+    option (google.api.http) = { put: "/v1/guilds/{guild_id}/events/{event_id}/rsvp" body: "*" };
+  }
+  rpc ListRsvps(ListRsvpsRequest) returns (ListRsvpsResponse) {
+    option (google.api.http) = { get: "/v1/guilds/{guild_id}/events/{event_id}/rsvps" };
+  }
+
+  rpc UpdateOccurrence(UpdateOccurrenceRequest) returns (EventOccurrence) {
+    option (google.api.http) = {
+      patch: "/v1/guilds/{guild_id}/events/{event_id}/occurrences/{occurrence_id}"
+      body: "*"
+    };
+  }
+  rpc CancelOccurrence(CancelOccurrenceRequest) returns (EmptyResponse) {
+    option (google.api.http) = {
+      delete: "/v1/guilds/{guild_id}/events/{event_id}/occurrences/{occurrence_id}"
+    };
+  }
+  rpc RestoreOccurrence(RestoreOccurrenceRequest) returns (EmptyResponse) {
+    option (google.api.http) = {
+      post: "/v1/guilds/{guild_id}/events/{event_id}/occurrences/{occurrence_id}/restore"
+      body: "*"
+    };
+  }
+}

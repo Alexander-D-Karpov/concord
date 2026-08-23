@@ -8,6 +8,7 @@ import (
 
 	adminv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/admin/v1"
 	authv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/auth/v1"
+	calendarv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/calendar/v1"
 	callv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/call/v1"
 	channelsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/channels/v1"
 	chatv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/chat/v1"
@@ -19,6 +20,7 @@ import (
 	pushv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/push/v1"
 	registryv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/registry/v1"
 	rolesv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/roles/v1"
+	tasksv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/tasks/v1"
 	unfurlv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/unfurl/v1"
 	usersv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/users/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/middleware"
@@ -85,6 +87,8 @@ func (g *Gateway) Init(ctx context.Context) error {
 		invitesv1.RegisterInvitesServiceHandlerFromEndpoint,
 		rolesv1.RegisterRolesServiceHandlerFromEndpoint,
 		callv1.RegisterCallServiceHandlerFromEndpoint,
+		calendarv1.RegisterCalendarServiceHandlerFromEndpoint,
+		tasksv1.RegisterTasksServiceHandlerFromEndpoint,
 		registryv1.RegisterRegistryServiceHandlerFromEndpoint,
 		friendsv1.RegisterFriendsServiceHandlerFromEndpoint,
 		dmv1.RegisterDMServiceHandlerFromEndpoint,

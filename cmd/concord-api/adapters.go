@@ -4,10 +4,14 @@ import (
 	"context"
 	"strconv"
 
+	calendarv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/calendar/v1"
 	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
+	streamv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/stream/v1"
+	tasksv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/tasks/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/channels"
 	"github.com/Alexander-D-Karpov/concord/internal/chat"
 	"github.com/Alexander-D-Karpov/concord/internal/dm"
+	"github.com/Alexander-D-Karpov/concord/internal/events"
 	"github.com/Alexander-D-Karpov/concord/internal/features"
 	"github.com/Alexander-D-Karpov/concord/internal/guilds"
 	"github.com/Alexander-D-Karpov/concord/internal/permissions"
@@ -300,4 +304,72 @@ func (s *scheduledSender) SendScheduledDirectMessage(ctx context.Context, m feat
 		PresetID:       m.MessageID,
 	})
 	return err
+}
+
+// calendarPublisher translates the calendar service's transport-neutral event
+// envelope into stream events and fans them out.
+//
+// internal/calendar deliberately does not import stream/v1: its oneof wrapper
+// types are generated with unexported interfaces, so any package that builds one
+// must be edited in lockstep with stream.proto. Keeping the translation here
+// means the calendar package never has to be.
+type calendarPublisher struct{ hub *events.Hub }
+
+// PublishToUsers delivers ev to each recipient. Delivery is best-effort: a user
+// with no live connection simply misses it, which is how the Hub already behaves.
+// The calendar service has already filtered the recipient list on ViewEvents.
+func (p calendarPublisher) PublishToUsers(_ context.Context, ids []uuid.UUID, ev *calendarv1.CalendarStreamEvent) {
+	var out *streamv1.ServerEvent
+	switch v := ev.GetPayload().(type) {
+	case *calendarv1.CalendarStreamEvent_CalendarEventCreated:
+		out = &streamv1.ServerEvent{Payload: &streamv1.ServerEvent_CalendarEventCreated{CalendarEventCreated: v.CalendarEventCreated}}
+	case *calendarv1.CalendarStreamEvent_CalendarEventUpdated:
+		out = &streamv1.ServerEvent{Payload: &streamv1.ServerEvent_CalendarEventUpdated{CalendarEventUpdated: v.CalendarEventUpdated}}
+	case *calendarv1.CalendarStreamEvent_CalendarEventDeleted:
+		out = &streamv1.ServerEvent{Payload: &streamv1.ServerEvent_CalendarEventDeleted{CalendarEventDeleted: v.CalendarEventDeleted}}
+	case *calendarv1.CalendarStreamEvent_CalendarEventRsvpUpdated:
+		out = &streamv1.ServerEvent{Payload: &streamv1.ServerEvent_CalendarEventRsvpUpdated{CalendarEventRsvpUpdated: v.CalendarEventRsvpUpdated}}
+	case *calendarv1.CalendarStreamEvent_CalendarOccurrenceUpdated:
+		out = &streamv1.ServerEvent{Payload: &streamv1.ServerEvent_CalendarOccurrenceUpdated{CalendarOccurrenceUpdated: v.CalendarOccurrenceUpdated}}
+	case *calendarv1.CalendarStreamEvent_CalendarEventReminder:
+		out = &streamv1.ServerEvent{Payload: &streamv1.ServerEvent_CalendarEventReminder{CalendarEventReminder: v.CalendarEventReminder}}
+	default:
+		return
+	}
+	out.EventId, out.CreatedAt = uuid.New().String(), timestamppb.Now()
+	for _, id := range ids {
+		p.hub.BroadcastToUser(id.String(), out)
+	}
+}
+
+// taskEventSink translates the task service's transport-neutral events into
+// stream events and fans them out.
+//
+// Same reasoning as calendarPublisher: internal/tasks does not import stream/v1,
+// whose oneof wrappers would otherwise force it to change in lockstep with
+// stream.proto. The task service resolves its own recipient list.
+type taskEventSink struct{ hub *events.Hub }
+
+// PublishToUser delivers one task event to one recipient, best-effort.
+func (s taskEventSink) PublishToUser(_ context.Context, userID uuid.UUID, ev *tasksv1.TaskEvent) {
+	out := &streamv1.ServerEvent{EventId: uuid.New().String(), CreatedAt: timestamppb.Now()}
+	switch p := ev.Payload.(type) {
+	case *tasksv1.TaskEvent_CardCreated:
+		out.Payload = &streamv1.ServerEvent_TaskCardCreated{TaskCardCreated: p.CardCreated}
+	case *tasksv1.TaskEvent_CardUpdated:
+		out.Payload = &streamv1.ServerEvent_TaskCardUpdated{TaskCardUpdated: p.CardUpdated}
+	case *tasksv1.TaskEvent_CardMoved:
+		out.Payload = &streamv1.ServerEvent_TaskCardMoved{TaskCardMoved: p.CardMoved}
+	case *tasksv1.TaskEvent_CardDeleted:
+		out.Payload = &streamv1.ServerEvent_TaskCardDeleted{TaskCardDeleted: p.CardDeleted}
+	case *tasksv1.TaskEvent_ColumnsUpdated:
+		out.Payload = &streamv1.ServerEvent_TaskColumnsUpdated{TaskColumnsUpdated: p.ColumnsUpdated}
+	case *tasksv1.TaskEvent_BoardUpdated:
+		out.Payload = &streamv1.ServerEvent_TaskBoardUpdated{TaskBoardUpdated: p.BoardUpdated}
+	case *tasksv1.TaskEvent_BoardDeleted:
+		out.Payload = &streamv1.ServerEvent_TaskBoardDeleted{TaskBoardDeleted: p.BoardDeleted}
+	default:
+		return
+	}
+	s.hub.BroadcastToUser(userID.String(), out)
 }
