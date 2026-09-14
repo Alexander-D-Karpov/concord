@@ -187,7 +187,6 @@ func (h *Hub) autoSubscribeUserRooms(ctx context.Context, client *Client, userID
 		}
 	}
 
-	// Also subscribe to DM channels
 	dmRows, err := h.pool.Query(ctx,
 		`SELECT id FROM dm_channels WHERE user1_id = $1 OR user2_id = $1`, userID)
 	if err != nil {
