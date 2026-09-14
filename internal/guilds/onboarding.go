@@ -153,10 +153,6 @@ type WelcomeSender interface {
 // works, which is why this is a setter rather than a constructor argument.
 func (s *Service) SetWelcomeSender(w WelcomeSender) { s.welcome = w }
 
-// ---------------------------------------------------------------------------
-// The join hook
-// ---------------------------------------------------------------------------
-
 // applyOnboarding runs a guild's arrival flow for a member who has just been
 // added. It is called from AddMember, which is the single join path every route
 // funnels through, so an invite-driven join and any other kind get the same
@@ -288,10 +284,6 @@ func (s *Service) renderWelcome(ctx context.Context, guildID, userID uuid.UUID, 
 	}
 	return out, nil
 }
-
-// ---------------------------------------------------------------------------
-// Configuration RPCs
-// ---------------------------------------------------------------------------
 
 // GetOnboarding returns a guild's onboarding configuration. Requires
 // MANAGE_GUILD: the configuration names roles and the channel the welcome is
@@ -505,10 +497,6 @@ func (s *Service) validateOnboarding(ctx context.Context, guildID, caller uuid.U
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// Screening RPCs
-// ---------------------------------------------------------------------------
-
 // GetMemberScreening returns the caller's own view of a guild's rules. Members
 // only — and deliberately available to a member who has not accepted yet, since
 // they are the entire audience for it.
@@ -587,10 +575,6 @@ func (s *Service) screeningFor(ctx context.Context, guildID, userID uuid.UUID) (
 		Accepted: accepted,
 	}, nil
 }
-
-// ---------------------------------------------------------------------------
-// Storage
-// ---------------------------------------------------------------------------
 
 // GetOnboarding returns a guild's onboarding configuration, or the defaults when
 // it has never been configured. It is uncached: it is read once per join, which
