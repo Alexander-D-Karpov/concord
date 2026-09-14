@@ -14,8 +14,10 @@ import (
 
 	authv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/auth/v1"
 	callv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/call/v1"
-	membershipv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/membership/v1"
-	roomsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/rooms/v1"
+	channelsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/channels/v1"
+	commonv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/common/v1"
+	guildsv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/guilds/v1"
+	invitesv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/invites/v1"
 	usersv1 "github.com/Alexander-D-Karpov/concord/api/gen/go/users/v1"
 	"github.com/Alexander-D-Karpov/concord/internal/voice/crypto"
 	"github.com/Alexander-D-Karpov/concord/internal/voice/protocol"
@@ -52,7 +54,7 @@ var (
 	numClients           = flag.Int("clients", 3, "simulated clients")
 	testDur              = flag.Duration("duration", 30*time.Second, "test duration")
 	sendVideo            = flag.Bool("video", false, "send fake video packets")
-	roomName             = flag.String("room", "stress-test-room", "room name")
+	roomName             = flag.String("room", "stress-test-room", "guild name; its voice channel is what bots join")
 	baseHandle           = flag.String("handle", "stressbot", "base handle")
 	pw                   = flag.String("password", "testtest123", "bot password")
 	audioRateMs          = flag.Int("audio-rate", 20, "audio interval ms")
@@ -183,9 +185,10 @@ func main() {
 
 	authC := authv1.NewAuthServiceClient(conn)
 	usersC := usersv1.NewUsersServiceClient(conn)
-	roomsC := roomsv1.NewRoomsServiceClient(conn)
+	guildsC := guildsv1.NewGuildsServiceClient(conn)
+	channelsC := channelsv1.NewChannelsServiceClient(conn)
 	callC := callv1.NewCallServiceClient(conn)
-	memberC := membershipv1.NewMembershipServiceClient(conn)
+	invitesC := invitesv1.NewInvitesServiceClient(conn)
 
 	st := &stats{}
 	bots := make([]*bot, *numClients)
@@ -214,38 +217,66 @@ func main() {
 		}
 	}
 
-	log.Printf("[SETUP] creating room %q", *roomName)
+	log.Printf("[SETUP] creating guild %q", *roomName)
 	ownerCtx := withAuth(rpcBaseCtx, bots[0].token)
 
-	roomResp, err := roomsC.CreateRoom(ownerCtx, &roomsv1.CreateRoomRequest{
+	// A channel is now either text or voice, and JoinVoice refuses a text one, so
+	// the harness has to find the guild's voice channel rather than its "room".
+	// CreateGuild seeds a text and a voice channel, so the common path needs no
+	// follow-up call.
+	var guildID, voiceChannelID string
+
+	guildResp, err := guildsC.CreateGuild(ownerCtx, &guildsv1.CreateGuildRequest{
 		Name:        *roomName,
 		Description: "voice stress test",
 	})
 	if err != nil {
-		log.Printf("[SETUP] create room failed (may exist): %v — listing", err)
-		lr, err2 := roomsC.ListRoomsForUser(ownerCtx, &roomsv1.ListRoomsForUserRequest{})
+		log.Printf("[SETUP] create guild failed (may exist): %v — listing", err)
+		lg, err2 := guildsC.ListMyGuilds(ownerCtx, &guildsv1.ListMyGuildsRequest{})
 		if err2 != nil {
-			log.Fatalf("list rooms: %v", err2)
+			log.Fatalf("list guilds: %v", err2)
 		}
-		found := false
-		for _, r := range lr.Rooms {
-			if r.Name == *roomName {
-				for _, b := range bots {
-					b.roomID = r.Id
-				}
-				found = true
+		for _, g := range lg.Guilds {
+			if g.Name == *roomName {
+				guildID = g.Id
 				break
 			}
 		}
-		if !found {
-			log.Fatalf("room %q not found", *roomName)
+		if guildID == "" {
+			log.Fatalf("guild %q not found", *roomName)
 		}
 	} else {
-		for _, b := range bots {
-			b.roomID = roomResp.Id
-		}
+		guildID = guildResp.Guild.Id
+		voiceChannelID = firstVoiceChannel(guildResp.Channels)
 	}
-	log.Printf("[SETUP] room_id=%s", bots[0].roomID)
+
+	if voiceChannelID == "" {
+		lc, err := channelsC.ListChannels(ownerCtx, &channelsv1.ListChannelsRequest{GuildId: guildID})
+		if err != nil {
+			log.Fatalf("list channels: %v", err)
+		}
+		voiceChannelID = firstVoiceChannel(lc.Channels)
+	}
+
+	// A guild seeded before voice channels existed, or one whose voice channel was
+	// deleted, still needs somewhere to connect.
+	if voiceChannelID == "" {
+		log.Printf("[SETUP] guild has no voice channel — creating one")
+		ch, err := channelsC.CreateChannel(ownerCtx, &channelsv1.CreateChannelRequest{
+			GuildId: guildID,
+			Name:    "stress-voice",
+			Type:    commonv1.ChannelType_CHANNEL_TYPE_VOICE,
+		})
+		if err != nil {
+			log.Fatalf("create voice channel: %v", err)
+		}
+		voiceChannelID = ch.Id
+	}
+
+	for _, b := range bots {
+		b.roomID = voiceChannelID
+	}
+	log.Printf("[SETUP] guild_id=%s voice_channel_id=%s", guildID, voiceChannelID)
 
 	// fast-join relies on the server's VOICE_DEBUG gate to skip the membership check,
 	// so bots can JoinVoice directly without the invite/accept round-trips. Without a
@@ -253,25 +284,22 @@ func main() {
 	if *fastJoin {
 		log.Printf("[SETUP] fast-join: skipping invites, bots join voice directly (needs server VOICE_DEBUG=true)")
 	} else {
+		// Membership is guild-level now, and invites are codes rather than rows
+		// addressed to a user, so each bot is given its own direct invite code and
+		// redeems it.
 		for i := 1; i < *numClients; i++ {
-			log.Printf("[SETUP] inviting bot %d (%s) to room", i, bots[i].userID)
-			_, err := memberC.Invite(ownerCtx, &membershipv1.InviteRequest{
-				RoomId: bots[0].roomID,
-				UserId: bots[i].userID,
+			log.Printf("[SETUP] inviting bot %d (%s) to guild", i, bots[i].userID)
+			inv, err := invitesC.CreateDirectInvite(ownerCtx, &invitesv1.CreateDirectInviteRequest{
+				GuildId: guildID,
+				UserId:  bots[i].userID,
 			})
 			if err != nil {
-				log.Printf("[SETUP] invite bot %d failed (may already be member): %v", i, err)
-			} else {
-				botCtx := withAuth(rpcBaseCtx, bots[i].token)
-				invites, err := memberC.ListRoomInvites(botCtx, &membershipv1.ListRoomInvitesRequest{})
-				if err == nil {
-					for _, inv := range invites.Incoming {
-						if inv.RoomId == bots[0].roomID {
-							_, _ = memberC.AcceptRoomInvite(botCtx, &membershipv1.AcceptRoomInviteRequest{InviteId: inv.Id})
-							break
-						}
-					}
-				}
+				log.Printf("[SETUP] invite bot %d failed (may already be a member): %v", i, err)
+				continue
+			}
+			botCtx := withAuth(rpcBaseCtx, bots[i].token)
+			if _, err := invitesC.AcceptInvite(botCtx, &invitesv1.AcceptInviteRequest{Code: inv.Code}); err != nil {
+				log.Printf("[SETUP] bot %d could not accept invite: %v", i, err)
 			}
 		}
 	}
@@ -504,4 +532,17 @@ func main() {
 	if st.errors.Load() > 0 {
 		os.Exit(1)
 	}
+}
+
+// firstVoiceChannel returns the id of the first voice channel in the list, or ""
+// when there is none. Voice is the only channel type JoinVoice accepts: joining
+// a text channel used to be silently assigned a voice server, and is now a
+// BadRequest.
+func firstVoiceChannel(list []*commonv1.Channel) string {
+	for _, c := range list {
+		if c.GetType() == commonv1.ChannelType_CHANNEL_TYPE_VOICE {
+			return c.GetId()
+		}
+	}
+	return ""
 }

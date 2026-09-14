@@ -17,8 +17,24 @@ import (
 // types to the wire; every authorization decision lives in the service.
 type Handler struct {
 	guildsv1.UnimplementedGuildsServiceServer
-	service *Service
+	service  *Service
+	channels ChannelLister
 }
+
+// ChannelLister returns a guild's channels in wire form.
+//
+// CreateGuild seeds a text and a voice channel, and its response promises to
+// carry them so a client does not have to follow up with ListChannels just to
+// find where to post. guilds cannot build a commonv1.Channel itself without
+// duplicating the channels package's mapper, so the composition root supplies
+// this. Until it is set the response is still correct, just less useful: the
+// channels exist either way.
+type ChannelLister interface {
+	ListForGuild(ctx context.Context, guildID string) ([]*commonv1.Channel, error)
+}
+
+// SetChannelLister installs the lister used to populate CreateGuild's response.
+func (h *Handler) SetChannelLister(l ChannelLister) { h.channels = l }
 
 // NewHandler constructs the GuildsService handler.
 func NewHandler(service *Service) *Handler {
@@ -49,7 +65,15 @@ func (h *Handler) CreateGuild(ctx context.Context, req *guildsv1.CreateGuildRequ
 		return nil, errors.ToGRPCError(err)
 	}
 
-	return &guildsv1.CreateGuildResponse{Guild: toProtoGuild(guild)}, nil
+	resp := &guildsv1.CreateGuildResponse{Guild: toProtoGuild(guild)}
+	if h.channels != nil {
+		// Best-effort: the guild and its channels are already committed, so a
+		// failure here costs the caller one extra round trip, not the creation.
+		if chans, err := h.channels.ListForGuild(ctx, guild.ID.String()); err == nil {
+			resp.Channels = chans
+		}
+	}
+	return resp, nil
 }
 
 // GetGuild handles the GetGuild RPC; membership enforcement lives in the service.

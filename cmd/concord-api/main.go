@@ -285,6 +285,9 @@ func run() error {
 	channelsService := channels.NewService(channelsRepo, eventsHub, aside)
 	channelsService.SetPermissionChecker(permsService)
 	channelsHandler := channels.NewHandler(channelsService)
+	// CreateGuild seeds a text and a voice channel; this lets its response carry
+	// them so a client is not forced into a follow-up call to find where to post.
+	guildsHandler.SetChannelLister(guildChannelLister{channelsService})
 
 	readTrackingRepo := readtracking.NewRepository(database.Pool)
 	readTrackingSvc := readtracking.NewService(readTrackingRepo, eventsHub)

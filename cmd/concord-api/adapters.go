@@ -490,3 +490,12 @@ type automodModerator struct{ repo *guilds.Repository }
 func (m automodModerator) TimeoutMember(ctx context.Context, guildID, userID uuid.UUID, until time.Time) error {
 	return m.repo.SetMemberTimeout(ctx, guildID, userID, &until)
 }
+
+// guildChannelLister lets the guilds handler return a new guild's seeded
+// channels without duplicating the channels package's proto mapper.
+type guildChannelLister struct{ svc *channels.Service }
+
+// ListForGuild returns the guild's channels in wire form.
+func (l guildChannelLister) ListForGuild(ctx context.Context, guildID string) ([]*commonv1.Channel, error) {
+	return l.svc.ListChannelsProto(ctx, guildID)
+}

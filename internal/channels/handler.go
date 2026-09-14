@@ -279,3 +279,17 @@ func toProtoChannels(channels []*Channel) []*commonv1.Channel {
 	}
 	return out
 }
+
+// ListChannelsProto returns a guild's channels already mapped to their wire
+// form.
+//
+// It exists so another package can surface a channel list without importing this
+// one's unexported mapper -- specifically CreateGuild, which promises the seeded
+// channels in its response. Authorization is the same as ListChannels.
+func (s *Service) ListChannelsProto(ctx context.Context, guildID string) ([]*commonv1.Channel, error) {
+	list, err := s.ListChannels(ctx, guildID)
+	if err != nil {
+		return nil, err
+	}
+	return toProtoChannels(list), nil
+}

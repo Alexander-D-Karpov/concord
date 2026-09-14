@@ -200,6 +200,36 @@ func (r *Repository) Create(ctx context.Context, g *Guild) error {
 		return err
 	}
 
+	// Seed a text and a voice channel, matching what migration 025 gave every
+	// backfilled guild. A guild with no channels has nowhere to post and nowhere
+	// to talk, so it is not a usable guild -- which is why this is inside the
+	// transaction rather than a follow-up call. Doing it afterwards would let a
+	// crash in between leave a guild permanently empty.
+	//
+	// The rows are written here rather than through internal/channels because
+	// they must share this transaction; channels owns the table everywhere else.
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO channels (guild_id, name, type, created_by, position)
+		VALUES ($1, 'general', 0, $2, 0)
+		RETURNING id
+	`, g.ID, g.OwnerID).Scan(&g.SystemChannelID); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO channels (guild_id, name, type, created_by, position, region)
+		VALUES ($1, 'General Voice', 1, $2, 1, $3)
+	`, g.ID, g.OwnerID, nullableRegion(g.Region)); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx,
+		`UPDATE guilds SET system_channel_id = $2 WHERE id = $1`,
+		g.ID, g.SystemChannelID,
+	); err != nil {
+		return err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
