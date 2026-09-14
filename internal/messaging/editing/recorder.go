@@ -11,7 +11,6 @@ import (
 // message update.
 type Recorder struct{}
 
-// NewRecorder returns a Recorder.
 func NewRecorder() *Recorder { return &Recorder{} }
 
 // RecordRoom appends the previous content of a room message to message_edits with
