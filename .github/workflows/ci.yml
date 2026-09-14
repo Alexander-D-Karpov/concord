@@ -109,19 +109,13 @@ jobs:
       - name: Generate protobuf
         run: make proto
 
-      - name: Run unit tests
-        run: make test-unit
-        env:
-          DB_HOST: localhost
-          DB_PORT: 5432
-          DB_USER: postgres
-          DB_PASSWORD: postgres
-          DB_NAME: concord_test
-          REDIS_HOST: localhost
-          REDIS_PORT: 6379
-
-      - name: Run integration tests
-        run: make test-integration
+      # Runs the whole suite, not just tests/unit and tests/integration. The
+      # narrower targets left every _test.go under internal/ and cmd/ — the
+      # auth, perms, roles and voice tests among them — outside CI entirely.
+      # `make test` also covers tools/voicetest, a separate go.work module that
+      # `go test ./...` from the root does not reach.
+      - name: Run tests
+        run: make test
         env:
           DB_HOST: localhost
           DB_PORT: 5432
