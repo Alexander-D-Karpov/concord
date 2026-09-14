@@ -424,7 +424,7 @@ func (s *Service) SendMessage(ctx context.Context, params SendMessageParams) (*M
 	}
 
 	if s.hub != nil {
-		go s.hub.BroadcastToRoom(params.RoomID, &streamv1.ServerEvent{
+		s.hub.GoBroadcastToRoom(params.RoomID, &streamv1.ServerEvent{
 			EventId:   uuid.New().String(),
 			CreatedAt: timestamppb.Now(),
 			Payload: &streamv1.ServerEvent_MessageCreated{
@@ -599,7 +599,7 @@ func (s *Service) EditMessage(ctx context.Context, roomID string, messageID int6
 	s.requeuePreviewsAfterEdit(ctx, msg.RoomID, messageID, msg.Content, settings.LinkPreviewsEnabled)
 
 	if s.hub != nil {
-		go s.hub.BroadcastToRoom(roomID, &streamv1.ServerEvent{
+		s.hub.GoBroadcastToRoom(roomID, &streamv1.ServerEvent{
 			EventId:   uuid.New().String(),
 			CreatedAt: timestamppb.Now(),
 			Payload: &streamv1.ServerEvent_MessageEdited{
@@ -668,7 +668,7 @@ func (s *Service) DeleteMessage(ctx context.Context, roomID string, messageID in
 	}
 
 	if s.hub != nil {
-		go s.hub.BroadcastToRoom(roomID, &streamv1.ServerEvent{
+		s.hub.GoBroadcastToRoom(roomID, &streamv1.ServerEvent{
 			EventId:   uuid.New().String(),
 			CreatedAt: timestamppb.Now(),
 			Payload: &streamv1.ServerEvent_MessageDeleted{
@@ -764,7 +764,7 @@ func (s *Service) AddReaction(ctx context.Context, roomID string, messageID int6
 	}
 
 	if s.hub != nil {
-		go s.hub.BroadcastToRoom(roomID, &streamv1.ServerEvent{
+		s.hub.GoBroadcastToRoom(roomID, &streamv1.ServerEvent{
 			EventId:   uuid.New().String(),
 			CreatedAt: timestamppb.Now(),
 			Payload: &streamv1.ServerEvent_MessageReactionAdded{
@@ -822,7 +822,7 @@ func (s *Service) RemoveReaction(ctx context.Context, roomID string, messageID i
 	}
 
 	if s.hub != nil {
-		go s.hub.BroadcastToRoom(roomID, &streamv1.ServerEvent{
+		s.hub.GoBroadcastToRoom(roomID, &streamv1.ServerEvent{
 			EventId:   uuid.New().String(),
 			CreatedAt: timestamppb.Now(),
 			Payload: &streamv1.ServerEvent_MessageReactionRemoved{
@@ -881,7 +881,7 @@ func (s *Service) PinMessage(ctx context.Context, roomID string, messageID int64
 	}
 
 	if s.hub != nil {
-		go s.hub.BroadcastToRoom(roomID, &streamv1.ServerEvent{
+		s.hub.GoBroadcastToRoom(roomID, &streamv1.ServerEvent{
 			EventId:   uuid.New().String(),
 			CreatedAt: timestamppb.Now(),
 			Payload: &streamv1.ServerEvent_MessagePinned{
@@ -930,7 +930,7 @@ func (s *Service) UnpinMessage(ctx context.Context, roomID string, messageID int
 	}
 
 	if s.hub != nil {
-		go s.hub.BroadcastToRoom(roomID, &streamv1.ServerEvent{
+		s.hub.GoBroadcastToRoom(roomID, &streamv1.ServerEvent{
 			EventId:   uuid.New().String(),
 			CreatedAt: timestamppb.Now(),
 			Payload: &streamv1.ServerEvent_MessageUnpinned{

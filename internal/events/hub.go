@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -38,9 +39,51 @@ type Client struct {
 	Stream   streamv1.StreamService_EventStreamServer
 	RoomSubs map[string]bool
 	SendChan chan *streamv1.ServerEvent
-	mu       sync.RWMutex
-	ctx      context.Context
-	cancel   context.CancelFunc
+	// mu guards RoomSubs and closed. Senders hold it for reading across the
+	// whole send so SendChan cannot be closed underneath them; closeSend holds
+	// it for writing. Lock order is always h.mu then Client.mu, never the
+	// reverse.
+	closed bool
+	mu     sync.RWMutex
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// trySend delivers event on the client's channel without blocking, reporting
+// whether it was queued. It returns false if the client is already closed or
+// its buffer is full; both are best-effort drops by design.
+//
+// The send stays inside the read lock: that is what makes it safe against a
+// concurrent closeSend. It must remain non-blocking — a blocking send here
+// would hold mu for reading while closeSend waits to acquire it for writing,
+// turning a dropped event into a deadlock.
+func (c *Client) trySend(event *streamv1.ServerEvent) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.closed {
+		return false
+	}
+
+	select {
+	case c.SendChan <- event:
+		return true
+	default:
+		return false
+	}
+}
+
+// closeSend closes the client's channel so writePump exits. It is idempotent,
+// so RemoveClient and Shutdown racing over the same client cannot double-close.
+func (c *Client) closeSend() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return
+	}
+	c.closed = true
+	close(c.SendChan)
 }
 
 // NewHub creates an empty Hub. The pool is used to look up a user's room and DM
@@ -240,6 +283,29 @@ func (h *Hub) BroadcastToRoom(roomID string, event *streamv1.ServerEvent) {
 	h.BroadcastToRoomExcept(roomID, nil, event)
 }
 
+// GoBroadcastToRoom runs BroadcastToRoom on its own goroutine and recovers any
+// panic raised there.
+//
+// Callers must prefer this over a bare `go hub.BroadcastToRoom(...)`. The gRPC
+// recovery interceptors only guard the handler's own goroutine, so a panic on a
+// goroutine the handler spawned is unrecoverable and terminates the process.
+// Fan-out is best-effort and must never be able to do that.
+func (h *Hub) GoBroadcastToRoom(roomID string, event *streamv1.ServerEvent) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				h.logger.Error("recovered panic in room broadcast",
+					zap.String("room_id", roomID),
+					zap.Any("panic", r),
+					zap.ByteString("stack", debug.Stack()),
+				)
+			}
+		}()
+
+		h.BroadcastToRoom(roomID, event)
+	}()
+}
+
 // BroadcastToRoomExcept is BroadcastToRoom with a set of user ids that must not
 // receive the event. A nil or empty exclude behaves exactly like BroadcastToRoom.
 //
@@ -302,15 +368,14 @@ func (h *Hub) BroadcastToRoomExcept(roomID string, exclude map[string]struct{}, 
 		h.mu.RUnlock()
 
 		if ok {
-			select {
-			case client.SendChan <- event:
+			if client.trySend(event) {
 				successCount++
 				h.logger.Debug("sent event to user",
 					zap.String("user_id", userID),
 					zap.String("event_id", event.EventId),
 				)
-			default:
-				h.logger.Warn("client channel full, dropping event",
+			} else {
+				h.logger.Warn("client channel full or closed, dropping event",
 					zap.String("user_id", userID),
 					zap.String("event_id", event.EventId),
 				)
@@ -354,7 +419,7 @@ func (h *Hub) RemoveClient(userID string) {
 	}
 
 	client.cancel()
-	close(client.SendChan)
+	client.closeSend()
 	delete(h.clients, userID)
 
 	h.logger.Info("client disconnected", zap.String("user_id", userID))
@@ -488,10 +553,8 @@ func (h *Hub) BroadcastToUser(userID string, event *streamv1.ServerEvent) {
 	if event.CreatedAt == nil {
 		event.CreatedAt = timestamppb.Now()
 	}
-	select {
-	case client.SendChan <- event:
-	default:
-		h.logger.Warn("client channel full, dropping user event",
+	if !client.trySend(event) {
+		h.logger.Warn("client channel full or closed, dropping user event",
 			zap.String("user_id", userID),
 			zap.String("event_id", event.EventId),
 		)
@@ -582,13 +645,7 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 
 	for _, client := range clientsToClose {
 		client.cancel()
-
-		select {
-		case <-client.SendChan:
-		default:
-		}
-
-		close(client.SendChan)
+		client.closeSend()
 	}
 
 	h.logger.Info("all clients force-disconnected")
