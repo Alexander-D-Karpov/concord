@@ -149,8 +149,6 @@ func isBlockedIP(ip net.IP) bool {
 	return false
 }
 
-// cacheKey returns the cache key for a preview, namespacing the raw URL under
-// "unfurl:".
 func (s *Service) cacheKey(rawURL string) string { return "unfurl:" + rawURL }
 
 // Unfurl returns a link preview for rawURL. It rejects non-http(s) URLs, serves a

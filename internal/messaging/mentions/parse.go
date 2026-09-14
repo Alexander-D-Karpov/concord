@@ -75,7 +75,6 @@ type Parser struct {
 	pool *pgxpool.Pool
 }
 
-// NewParser builds a Parser over the given connection pool.
 func NewParser(pool *pgxpool.Pool) *Parser { return &Parser{pool: pool} }
 
 // Parse extracts @handles from content and resolves them to user IDs, merging

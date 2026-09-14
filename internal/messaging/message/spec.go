@@ -124,7 +124,6 @@ type Core struct {
 	spec TableSpec
 }
 
-// NewCore returns a Core bound to pool and the given surface TableSpec.
 func NewCore(pool *pgxpool.Pool, spec TableSpec) *Core {
 	return &Core{pool: pool, spec: spec}
 }
@@ -133,8 +132,4 @@ func NewCore(pool *pgxpool.Pool, spec TableSpec) *Core {
 // custom queries needing scanCore-compatible columns.
 func (c *Core) SelectColumns() string { return c.spec.selectColumns() }
 
-// MessagesTable returns the name of this surface's messages table.
 func (c *Core) MessagesTable() string { return c.spec.Messages }
-
-// Keep the pgx import referenced even if pgx.ErrNoRows is only used elsewhere.
-var _ = pgx.ErrNoRows

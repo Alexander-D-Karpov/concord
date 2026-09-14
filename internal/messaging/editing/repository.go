@@ -4,7 +4,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -24,7 +23,6 @@ type Reader struct {
 	pool *pgxpool.Pool
 }
 
-// NewReader returns a Reader backed by pool.
 func NewReader(pool *pgxpool.Pool) *Reader { return &Reader{pool: pool} }
 
 // ListRoom returns a room message's edit history from message_edits, newest
@@ -57,6 +55,3 @@ func (r *Reader) list(ctx context.Context, sql string, messageID int64) ([]Entry
 	}
 	return out, rows.Err()
 }
-
-// Keep the pgx import referenced even if pgx.ErrNoRows is only used elsewhere.
-var _ = pgx.ErrNoRows

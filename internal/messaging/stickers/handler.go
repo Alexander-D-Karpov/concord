@@ -18,10 +18,8 @@ type Handler struct {
 	svc *Service
 }
 
-// NewHandler wraps svc in its proto adapter.
 func NewHandler(svc *Service) *Handler { return &Handler{svc: svc} }
 
-// actor extracts the authenticated caller from ctx.
 func actor(ctx context.Context) (uuid.UUID, error) {
 	userID := interceptor.GetUserID(ctx)
 	if userID == "" {
@@ -179,7 +177,6 @@ func optionalUUID(s, field string) (uuid.UUID, error) {
 	return id, nil
 }
 
-// packsToProto renders a pack list on the wire.
 func packsToProto(packs []Pack) []*commonv1.StickerPack {
 	out := make([]*commonv1.StickerPack, 0, len(packs))
 	for _, p := range packs {

@@ -79,7 +79,6 @@ func TestScan(t *testing.T) {
 			want:    refs(user("example")),
 		},
 
-		// --- masking: the bar this rewrite exists to clear ---
 		{
 			name:    "everyone inside a fenced block does not ping",
 			content: "look at this:\n```\n@everyone is the syntax\n```\ndone",

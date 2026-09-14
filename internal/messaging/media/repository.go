@@ -12,7 +12,6 @@ import (
 // stateless.
 type Indexer struct{}
 
-// NewIndexer returns a ready-to-use Indexer.
 func NewIndexer() *Indexer { return &Indexer{} }
 
 // mediaTypeFor maps a MIME content type to the media_index media_type code:

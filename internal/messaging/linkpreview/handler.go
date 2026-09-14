@@ -13,7 +13,6 @@ type Handler struct {
 	service *Service
 }
 
-// NewHandler wires a Handler to the given Service.
 func NewHandler(service *Service) *Handler {
 	return &Handler{service: service}
 }
