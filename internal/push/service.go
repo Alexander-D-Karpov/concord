@@ -18,7 +18,6 @@ type Handler struct {
 	repo *Repository
 }
 
-// NewHandler returns a PushService handler backed by repo.
 func NewHandler(repo *Repository) *Handler { return &Handler{repo: repo} }
 
 func callerID(ctx context.Context) (uuid.UUID, error) {

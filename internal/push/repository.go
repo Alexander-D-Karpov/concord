@@ -34,7 +34,6 @@ type Device struct {
 // Repository is the push_devices data-access layer.
 type Repository struct{ pool *pgxpool.Pool }
 
-// NewRepository builds a push device repository.
 func NewRepository(pool *pgxpool.Pool) *Repository { return &Repository{pool: pool} }
 
 // Upsert inserts or updates the (user, device) row so a token rotation replaces the
