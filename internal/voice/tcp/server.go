@@ -135,7 +135,6 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		s.handler.HandleFramedTCP(buf, synthAddr, tp)
 	}
 
-	// On disconnect, drop the session bound to this connection.
 	if sess := s.sessions.GetByAddr(synthAddr); sess != nil {
 		s.sessions.RemoveSession(sess.ID)
 	}
