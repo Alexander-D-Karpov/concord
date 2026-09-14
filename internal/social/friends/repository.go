@@ -73,13 +73,10 @@ func NewRepositoryWithCache(pool *pgxpool.Pool, c *cache.Cache) *Repository {
 }
 
 const (
-	// friendListCacheTTL is how long a cached friend list stays valid.
 	friendListCacheTTL = 2 * time.Minute
-	// areFriendsCacheTTL is how long a cached are-friends boolean stays valid.
 	areFriendsCacheTTL = 5 * time.Minute
 )
 
-// friendListCacheKey returns the cache key for a user's friend list.
 func (r *Repository) friendListCacheKey(userID uuid.UUID) string {
 	return fmt.Sprintf("friends:%s", userID.String())
 }
@@ -93,7 +90,6 @@ func (r *Repository) friendshipCacheKey(userID, friendID uuid.UUID) string {
 	return fmt.Sprintf("friendship:%s:%s", userID.String(), friendID.String())
 }
 
-// pendingRequestsCacheKey returns the cache key for a user's pending requests.
 func (r *Repository) pendingRequestsCacheKey(userID uuid.UUID) string {
 	return fmt.Sprintf("friend_requests:%s", userID.String())
 }
