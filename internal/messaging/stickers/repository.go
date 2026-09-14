@@ -48,7 +48,6 @@ type Repository struct {
 	pool *pgxpool.Pool
 }
 
-// NewRepository constructs a Repository over pool.
 func NewRepository(pool *pgxpool.Pool) *Repository { return &Repository{pool: pool} }
 
 // Column lists shared by every query, so the SELECT order can never drift from
