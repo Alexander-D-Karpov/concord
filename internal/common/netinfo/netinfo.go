@@ -168,7 +168,6 @@ func firstPrivateIPv4() (string, error) {
 		return "", err
 	}
 	for _, iface := range ifaces {
-		// Skip down or loopback
 		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
 			continue
 		}
