@@ -7,13 +7,11 @@ import (
 	"strings"
 )
 
-// ---------------------------------------------------------------------------
 // Terminal renderers for the monitored client's live media.
 //
 // These are pure string producers so they are deterministic and unit-testable; the
 // TUI just places their output. Video uses ANSI 24-bit half-blocks (one character
 // cell = two vertically-stacked pixels), audio uses block sparklines / a VU bar.
-// ---------------------------------------------------------------------------
 
 // renderFrameHalfBlocks renders a videoFrame as ceil(h/2) rows of upper-half blocks
 // (▀): the glyph's foreground is the top pixel, background the bottom pixel, so each
