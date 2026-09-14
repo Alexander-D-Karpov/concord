@@ -25,11 +25,6 @@ var _ automodv1.AutoModServiceServer = (*Handler)(nil)
 // NewHandler constructs the AutoModService handler.
 func NewHandler(service *Service) *Handler { return &Handler{service: service} }
 
-// ---------------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------------
-
-// GetConfig handles the GetConfig RPC.
 func (h *Handler) GetConfig(ctx context.Context, req *automodv1.GetConfigRequest) (*automodv1.AutoModConfig, error) {
 	cfg, err := h.service.GetConfig(ctx, req.GetGuildId())
 	if err != nil {
@@ -79,11 +74,6 @@ func (h *Handler) UpdateConfig(ctx context.Context, req *automodv1.UpdateConfigR
 	return toProtoConfig(out), nil
 }
 
-// ---------------------------------------------------------------------------
-// Rules
-// ---------------------------------------------------------------------------
-
-// ListRules handles the ListRules RPC.
 func (h *Handler) ListRules(ctx context.Context, req *automodv1.ListRulesRequest) (*automodv1.ListRulesResponse, error) {
 	rules, err := h.service.ListRules(ctx, req.GetGuildId(), req.GetIncludeDisabled())
 	if err != nil {
@@ -96,7 +86,6 @@ func (h *Handler) ListRules(ctx context.Context, req *automodv1.ListRulesRequest
 	return &automodv1.ListRulesResponse{Rules: out}, nil
 }
 
-// CreateRule handles the CreateRule RPC.
 func (h *Handler) CreateRule(ctx context.Context, req *automodv1.CreateRuleRequest) (*automodv1.AutoModRule, error) {
 	guildID, err := parseUUID(req.GetGuildId(), "guild_id")
 	if err != nil {
@@ -143,17 +132,12 @@ func (h *Handler) UpdateRule(ctx context.Context, req *automodv1.UpdateRuleReque
 	return toProtoRule(&out), nil
 }
 
-// DeleteRule handles the DeleteRule RPC.
 func (h *Handler) DeleteRule(ctx context.Context, req *automodv1.DeleteRuleRequest) (*automodv1.EmptyResponse, error) {
 	if err := h.service.DeleteRule(ctx, req.GetGuildId(), req.GetRuleId()); err != nil {
 		return nil, errors.ToGRPCError(err)
 	}
 	return &automodv1.EmptyResponse{}, nil
 }
-
-// ---------------------------------------------------------------------------
-// Flags
-// ---------------------------------------------------------------------------
 
 // ListFlags handles the ListFlags RPC. open_only defaults to true: a review
 // queue means the entries still needing review.
@@ -170,17 +154,12 @@ func (h *Handler) ListFlags(ctx context.Context, req *automodv1.ListFlagsRequest
 	return &automodv1.ListFlagsResponse{Flags: out}, nil
 }
 
-// ResolveFlag handles the ResolveFlag RPC.
 func (h *Handler) ResolveFlag(ctx context.Context, req *automodv1.ResolveFlagRequest) (*automodv1.EmptyResponse, error) {
 	if err := h.service.ResolveFlag(ctx, req.GetGuildId(), req.GetFlagId()); err != nil {
 		return nil, errors.ToGRPCError(err)
 	}
 	return &automodv1.EmptyResponse{}, nil
 }
-
-// ---------------------------------------------------------------------------
-// Anti-raid
-// ---------------------------------------------------------------------------
 
 // GetLockdown handles the GetLockdown RPC. No lockdown is engaged=false, not
 // NOT_FOUND: it is the normal state.
@@ -195,7 +174,6 @@ func (h *Handler) GetLockdown(ctx context.Context, req *automodv1.GetLockdownReq
 	return &automodv1.GetLockdownResponse{Engaged: true, Lockdown: toProtoLockdown(l)}, nil
 }
 
-// EngageLockdown handles the EngageLockdown RPC.
 func (h *Handler) EngageLockdown(ctx context.Context, req *automodv1.EngageLockdownRequest) (*automodv1.AutoModLockdown, error) {
 	l, err := h.service.EngageLockdown(ctx, req.GetGuildId(), int(req.GetDurationSeconds()), req.GetReason())
 	if err != nil {
@@ -204,7 +182,6 @@ func (h *Handler) EngageLockdown(ctx context.Context, req *automodv1.EngageLockd
 	return toProtoLockdown(l), nil
 }
 
-// ReleaseLockdown handles the ReleaseLockdown RPC.
 func (h *Handler) ReleaseLockdown(ctx context.Context, req *automodv1.ReleaseLockdownRequest) (*automodv1.EmptyResponse, error) {
 	if err := h.service.ReleaseLockdown(ctx, req.GetGuildId()); err != nil {
 		return nil, errors.ToGRPCError(err)
@@ -212,7 +189,6 @@ func (h *Handler) ReleaseLockdown(ctx context.Context, req *automodv1.ReleaseLoc
 	return &automodv1.EmptyResponse{}, nil
 }
 
-// ListJoinQueue handles the ListJoinQueue RPC.
 func (h *Handler) ListJoinQueue(ctx context.Context, req *automodv1.ListJoinQueueRequest) (*automodv1.ListJoinQueueResponse, error) {
 	entries, err := h.service.ListJoinQueue(ctx, req.GetGuildId(), boolOrTrue(req.GetOpenOnly()),
 		int(req.GetLimit()), int(req.GetOffset()))
@@ -226,17 +202,12 @@ func (h *Handler) ListJoinQueue(ctx context.Context, req *automodv1.ListJoinQueu
 	return &automodv1.ListJoinQueueResponse{Entries: out}, nil
 }
 
-// ResolveJoin handles the ResolveJoin RPC.
 func (h *Handler) ResolveJoin(ctx context.Context, req *automodv1.ResolveJoinRequest) (*automodv1.EmptyResponse, error) {
 	if err := h.service.ResolveJoin(ctx, req.GetGuildId(), req.GetUserId(), req.GetApproved()); err != nil {
 		return nil, errors.ToGRPCError(err)
 	}
 	return &automodv1.EmptyResponse{}, nil
 }
-
-// ---------------------------------------------------------------------------
-// Conversion
-// ---------------------------------------------------------------------------
 
 // ruleFromProto assembles a domain Rule from the flat request fields shared by
 // create and update. It parses ids and maps enums; every other check is
