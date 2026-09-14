@@ -21,10 +21,8 @@ const (
 	serverIDMetadataKey = "x-voice-server-id"
 )
 
-// serverIDKeyType is the unexported context-key type for the authenticated server ID.
 type serverIDKeyType struct{}
 
-// serverIDCtxKey is the context key under which the authenticated server ID is stored.
 var serverIDCtxKey = serverIDKeyType{}
 
 // machineMethods is the set of registry RPCs authenticated by shared secret rather

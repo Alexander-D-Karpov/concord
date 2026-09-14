@@ -17,11 +17,8 @@ import (
 type contextKey string
 
 const (
-	// userIDKey is the context key under which the authenticated user ID is stored.
 	userIDKey contextKey = "user_id"
-	// handleKey is the context key under which the authenticated user handle is stored.
 	handleKey contextKey = "handle"
-	// claimsKey is the context key under which the full *jwt.Claims is stored.
 	claimsKey contextKey = "claims"
 )
 

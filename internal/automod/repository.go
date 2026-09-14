@@ -366,10 +366,6 @@ func (r *Repository) MemberRoleIDs(ctx context.Context, guildID, userID uuid.UUI
 	return out, rows.Err()
 }
 
-// ---------------------------------------------------------------------------
-// Flags
-// ---------------------------------------------------------------------------
-
 // CreateFlag files one message into the guild's review queue.
 func (r *Repository) CreateFlag(ctx context.Context, f Flag) (Flag, error) {
 	err := r.pool.QueryRow(ctx, `
@@ -444,10 +440,6 @@ func (r *Repository) ResolveFlag(ctx context.Context, guildID, flagID, moderator
 	}
 	return tag.RowsAffected() > 0, nil
 }
-
-// ---------------------------------------------------------------------------
-// Lockdown and the join queue
-// ---------------------------------------------------------------------------
 
 // GetLockdown returns a guild's engaged lockdown, or nil when none is engaged.
 // It does NOT filter out an expired one — the caller decides, via

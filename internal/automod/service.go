@@ -195,10 +195,6 @@ func (s *Service) requireManageGuild(ctx context.Context, guildID uuid.UUID) (uu
 	return caller, nil
 }
 
-// ---------------------------------------------------------------------------
-// The send path
-// ---------------------------------------------------------------------------
-
 // EvaluateMessage runs a guild's automod rules against one message and applies
 // every consequence except the block itself, which only the caller can do.
 //
@@ -415,10 +411,6 @@ func (s *Service) LinkFlags(ctx context.Context, flagIDs []uuid.UUID, messageID 
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Administration
-// ---------------------------------------------------------------------------
-
 // GetConfig returns a guild's automod configuration.
 func (s *Service) GetConfig(ctx context.Context, guildIDRaw string) (Config, error) {
 	guildID, err := parseUUID(guildIDRaw, "guild_id")
@@ -632,10 +624,6 @@ func (s *Service) ResolveFlag(ctx context.Context, guildIDRaw, flagIDRaw string)
 	})
 	return nil
 }
-
-// ---------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------
 
 // Paging bounds for the flag and join-queue listings, mirroring the audit
 // package's so an operator does not have to learn two.

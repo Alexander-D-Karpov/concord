@@ -177,9 +177,6 @@ func (r *Repository) List(ctx context.Context, region *string) ([]*VoiceServer, 
 // capacity target and CPU is clamped to 0..1, then weighted (sessions 0.4, cpu 0.3,
 // rooms 0.15, bandwidth 0.15) so no raw count dominates the others.
 func calculateLoadScore(activeRooms, activeSessions int32, cpu, outboundMbps float64) float64 {
-	// Normalize each signal to ~0..1 against soft capacity targets so CPU and
-	// egress actually influence placement — previously raw session/room counts
-	// dwarfed the 0..1 cpu and the (now real) Mbps rate.
 	const (
 		sessionTarget = 1000.0 // ~VOICE_CAPACITY
 		roomTarget    = 200.0
