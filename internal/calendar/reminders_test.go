@@ -37,7 +37,6 @@ func (p *recordingPublisher) remindersFor(eventID uuid.UUID) []*calendarv1.Calen
 	return out
 }
 
-// jobStatus reads one delivery job's status and attempt count.
 func jobStatus(t *testing.T, pool *pgxpool.Pool, eventID uuid.UUID) (status string, attempts int) {
 	t.Helper()
 	if err := pool.QueryRow(context.Background(),
@@ -48,7 +47,6 @@ func jobStatus(t *testing.T, pool *pgxpool.Pool, eventID uuid.UUID) (status stri
 	return status, attempts
 }
 
-// countJobs returns how many delivery jobs exist for an event.
 func countJobs(t *testing.T, pool *pgxpool.Pool, eventID uuid.UUID) int {
 	t.Helper()
 	var n int

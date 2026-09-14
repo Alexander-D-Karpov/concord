@@ -59,7 +59,6 @@ func toProtoRecurrence(r RecurrenceRule) *calendarv1.RecurrenceRule {
 	return out
 }
 
-// toProtoFrequency maps a stored frequency onto its enum value.
 func toProtoFrequency(f Frequency) calendarv1.RecurrenceFrequency {
 	switch f {
 	case FreqDaily:
@@ -112,7 +111,6 @@ func fromProtoFrequency(f calendarv1.RecurrenceFrequency) Frequency {
 	}
 }
 
-// toProtoOccurrence renders one expanded occurrence.
 func toProtoOccurrence(o *Occurrence) *calendarv1.EventOccurrence {
 	if o == nil {
 		return nil
@@ -165,7 +163,6 @@ func fromProtoRSVPStatus(s calendarv1.RsvpStatus) RSVPStatus {
 	}
 }
 
-// toProtoRSVPCounts renders an event's tally.
 func toProtoRSVPCounts(c RSVPCounts) *calendarv1.RsvpCounts {
 	return &calendarv1.RsvpCounts{
 		Going:    int32(c.Going),
@@ -174,7 +171,6 @@ func toProtoRSVPCounts(c RSVPCounts) *calendarv1.RsvpCounts {
 	}
 }
 
-// toProtoRSVP renders one member's answer.
 func toProtoRSVP(v RSVP) *calendarv1.Rsvp {
 	return &calendarv1.Rsvp{
 		EventId:   v.EventID.String(),
