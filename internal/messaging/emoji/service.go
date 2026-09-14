@@ -62,7 +62,6 @@ type Service struct {
 	logger *zap.Logger
 }
 
-// NewService assembles the emoji Service from its collaborators.
 func NewService(repo *Repository, blobs BlobStore, pc perms.Checker, logger *zap.Logger) *Service {
 	return &Service{repo: repo, blobs: blobs, perms: pc, logger: logger}
 }

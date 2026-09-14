@@ -16,16 +16,13 @@ import (
 // domain types. It holds no logic of its own; every decision is the Service's.
 //
 // It is a separate type rather than methods on Service because internal/features
-// composes it into one gRPC surface (see features.Aggregator) — the same split
-// polls and slow mode skipped and A8 asks for.
+// composes it into one gRPC surface (see features.Aggregator).
 type Handler struct {
 	svc *Service
 }
 
-// NewHandler wraps svc in its proto adapter.
 func NewHandler(svc *Service) *Handler { return &Handler{svc: svc} }
 
-// actor extracts the authenticated caller from ctx.
 func actor(ctx context.Context) (uuid.UUID, error) {
 	userID := interceptor.GetUserID(ctx)
 	if userID == "" {

@@ -34,7 +34,6 @@ type Repository struct {
 	pool *pgxpool.Pool
 }
 
-// NewRepository constructs a Repository over pool.
 func NewRepository(pool *pgxpool.Pool) *Repository { return &Repository{pool: pool} }
 
 // emojiColumns is the shared SELECT list, so every scan site stays in step with

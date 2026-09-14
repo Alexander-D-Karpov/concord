@@ -42,7 +42,6 @@ var (
 	nameRE = regexp.MustCompile(`^[a-zA-Z0-9_]{2,32}$`)
 )
 
-// ValidName reports whether name is a legal custom emoji name.
 func ValidName(name string) bool { return nameRE.MatchString(name) }
 
 // Render returns the stored form of a custom emoji reference.
