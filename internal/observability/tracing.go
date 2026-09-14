@@ -51,6 +51,49 @@ func RequestIDInterceptor(logger *zap.Logger) grpc.UnaryServerInterceptor {
 	}
 }
 
+// StreamRequestIDInterceptor is RequestIDInterceptor for streaming RPCs.
+//
+// The unary and stream chains are configured separately, so without this a
+// stream carries no request or correlation ID and nothing logged from a
+// long-lived stream can be tied back to the call that opened it.
+func StreamRequestIDInterceptor(logger *zap.Logger) grpc.StreamServerInterceptor {
+	return func(
+		srv interface{},
+		ss grpc.ServerStream,
+		info *grpc.StreamServerInfo,
+		handler grpc.StreamHandler,
+	) error {
+		ctx := ss.Context()
+		requestID := extractRequestID(ctx)
+		correlationID := extractCorrelationID(ctx)
+
+		ctx = context.WithValue(ctx, requestIDKey, requestID)
+		ctx = context.WithValue(ctx, correlationIDKey, correlationID)
+
+		enrichedLogger := logger.With(
+			zap.String("request_id", requestID),
+			zap.String("correlation_id", correlationID),
+			zap.String("method", info.FullMethod),
+		)
+
+		ctx = context.WithValue(ctx, loggerKey, enrichedLogger)
+
+		return handler(srv, &requestIDStream{ServerStream: ss, ctx: ctx})
+	}
+}
+
+// requestIDStream wraps a grpc.ServerStream to override its context with one
+// carrying the request and correlation IDs.
+type requestIDStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+// Context returns the ID-enriched context instead of the underlying stream's.
+func (s *requestIDStream) Context() context.Context {
+	return s.ctx
+}
+
 // extractRequestID returns the x-request-id from incoming metadata, or a freshly
 // generated ID when the header is absent.
 func extractRequestID(ctx context.Context) string {

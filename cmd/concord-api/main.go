@@ -232,6 +232,8 @@ func run() error {
 	} else {
 		rateLimiter = ratelimit.NewLimiter(nil, 500, 100, false, bypassToken)
 	}
+	// NewLimiter starts a cleanup goroutine that only Close stops.
+	defer rateLimiter.Close()
 	rateLimitInterceptor := ratelimit.NewInterceptor(rateLimiter)
 
 	storageService, err := storage.New(cfg.Storage.Path, cfg.Storage.URL, logger)
@@ -491,6 +493,8 @@ func run() error {
 		cfg.Voice.RegisterSecret,
 	)
 
+	// Order is significant: recovery must be outermost so it covers everything
+	// after it, and auth must precede anything that reads the identity.
 	interceptors := []grpc.UnaryServerInterceptor{
 		middleware.RecoveryInterceptor(logger),
 		observability.RequestIDInterceptor(logger),
@@ -500,10 +504,14 @@ func run() error {
 		authInterceptor.Unary(),
 		middleware.RequestLogInterceptor(),
 		rateLimitInterceptor.Unary(),
+		middleware.ValidationInterceptor(),
 	}
 
+	// No TimeoutInterceptor here: streams are long-lived by design. No
+	// machine-auth either, since the registry service has no streaming RPCs.
 	streamInterceptors := []grpc.StreamServerInterceptor{
 		middleware.StreamRecoveryInterceptor(logger),
+		observability.StreamRequestIDInterceptor(logger),
 		metrics.StreamServerInterceptor(),
 		authInterceptor.Stream(),
 		middleware.StreamRequestLogInterceptor(),
