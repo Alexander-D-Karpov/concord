@@ -1,4 +1,4 @@
-.PHONY: proto build clean clean-proto-deps test test-unit test-integration test-coverage test-cleanup \
+.PHONY: proto build voicetest clean clean-proto-deps test test-unit test-integration test-coverage test-cleanup \
         run-api run-voice lint deps install-tools all \
         up down restart rebuild ps logs logs-api logs-voice logs-db logs-redis \
         update pull images
@@ -16,13 +16,22 @@ DC := docker compose -p $(PROJECT) --env-file $(ENV_FILE) -f $(COMPOSE_FILE)
 proto:
 	@sh scripts/gen_proto.sh
 
-build:
+build: voicetest
 	@echo "Building concord-api..."
 	@go build -o bin/concord-api ./cmd/concord-api
 	@echo "Building concord-voice..."
 	@go build -o bin/concord-voice ./cmd/concord-voice
 	@echo "Building concord-cli..."
 	@go build -o bin/concord-cli ./cmd/concord-cli
+
+# tools/voicetest is a SEPARATE module (its own go.mod, joined through go.work),
+# so `go build ./...` from the repo root does not cover it. It kept importing
+# deleted packages through an entire API refactor for exactly that reason, and
+# only failed at runtime. Building it here turns a wire change that breaks the
+# harness into a build failure instead.
+voicetest:
+	@echo "Building voicetest (separate module)..."
+	@cd tools/voicetest && go build -o voicetest .
 
 clean:
 	@rm -rf bin/ api/gen/
@@ -39,6 +48,8 @@ test-cleanup:
 
 test: test-cleanup
 	@go test -v -race ./...
+	@echo "Testing voicetest (separate module)..."
+	@cd tools/voicetest && go test -race ./...
 
 test-unit: test-cleanup
 	@go test -v -race ./tests/unit/...
