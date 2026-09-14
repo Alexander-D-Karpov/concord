@@ -138,11 +138,10 @@ func (h *Handler) requireMember(ctx context.Context, roomID string) (string, err
 		return "", errors.ToGRPCError(errors.Forbidden("you are banned from this guild"))
 	}
 
-	// A timeout is "this member is silenced for a while", and until now it was
-	// stored by TimeoutMember and read by nothing -- a timed-out member could join
-	// voice and talk. Refusing the join is the only enforcement the API can apply:
-	// there is no API->SFU control path, so a session already in the call is not cut
-	// mid-sentence, and the timeout takes hold on the next join or token refresh.
+	// A timeout is "this member is silenced for a while". Refusing the join is the
+	// only enforcement the API can apply: there is no API->SFU control path, so a
+	// session already in the call is not cut mid-sentence, and the timeout takes
+	// hold on the next join or token refresh.
 	timedOut, err := h.guilds.IsTimedOut(ctx, guildID, userUUID)
 	if err != nil {
 		return "", errors.ToGRPCError(errors.Internal("failed to check timeout status", err))
