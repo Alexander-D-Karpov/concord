@@ -728,7 +728,6 @@ func (s *Service) StartCall(ctx context.Context, channelID string, audioOnly boo
 
 	call, err := s.repo.CreateCall(ctx, channelUUID, userUUID, &serverUUID)
 	if err != nil {
-		// roll back the voice session we just created
 		_ = s.voiceAssign.LeaveVoice(ctx, channelID, userUUID.String())
 		if errors.IsConflict(err) {
 			existing, getErr := s.repo.GetActiveCall(ctx, channelUUID)
@@ -789,7 +788,6 @@ func (s *Service) JoinCall(ctx context.Context, channelID string, audioOnly bool
 		return nil, nil, err
 	}
 
-	// if the assignment moved the call to a new server, persist it
 	if assignment.ServerID != preferredServerID {
 		if newID, perr := uuid.Parse(assignment.ServerID); perr == nil {
 			if uerr := s.repo.UpdateCallServer(ctx, call.ID, newID); uerr != nil {
@@ -839,7 +837,6 @@ func (s *Service) broadcastCallStarted(ctx context.Context, channelID, starterID
 			otherUserID = channel.User2ID
 		}
 
-		// Notify the other user that a call started
 		s.hub.BroadcastToUser(otherUserID.String(), &streamv1.ServerEvent{
 			EventId:   uuid.New().String(),
 			CreatedAt: timestamppb.Now(),

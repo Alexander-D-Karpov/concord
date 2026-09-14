@@ -84,10 +84,6 @@ type actor struct {
 	rank  int32
 }
 
-// ---------------------------------------------------------------------------
-// Roles
-// ---------------------------------------------------------------------------
-
 // ListRoles returns every role in a guild, strongest first. Any member may read
 // the list: role names, colors and positions are needed to render the member
 // list, and the permission bits they carry are already discoverable from the
@@ -483,10 +479,6 @@ func (s *Service) finishAssignment(ctx context.Context, guildID, userID uuid.UUI
 	return member, nil
 }
 
-// ---------------------------------------------------------------------------
-// Channel overwrites
-// ---------------------------------------------------------------------------
-
 // ListChannelOverwrites returns a channel's overwrites. It requires ViewChannel
 // in that channel rather than ManageRoles: a member who can open a channel may
 // see why their permissions there differ from their guild-wide ones, and the
@@ -700,10 +692,6 @@ func (s *Service) currentOverwrite(
 	return perms.Overwrite{}, nil
 }
 
-// ---------------------------------------------------------------------------
-// Permission catalog
-// ---------------------------------------------------------------------------
-
 // ListPermissionDefinitions returns every allocated permission bit with its
 // group, sorted by bit value so the output is stable across processes — Go map
 // iteration is randomized, and an unstable catalog would reorder a client's
@@ -719,10 +707,6 @@ func ListPermissionDefinitions() []PermissionDefinition {
 	sort.Slice(out, func(i, j int) bool { return out[i].Bit < out[j].Bit })
 	return out
 }
-
-// ---------------------------------------------------------------------------
-// Authorization helpers
-// ---------------------------------------------------------------------------
 
 // manager loads the caller's authority in a guild and requires ManageRoles.
 //
@@ -794,10 +778,6 @@ func (s *Service) roleInGuild(ctx context.Context, guildID, roleID uuid.UUID) (*
 	}
 	return role, nil
 }
-
-// ---------------------------------------------------------------------------
-// Small queries perms does not expose
-// ---------------------------------------------------------------------------
 
 // requireMember reports Forbidden unless userID is in guildID, and NotFound when
 // the guild does not exist or is soft-deleted.
@@ -898,10 +878,6 @@ func (s *Service) listMemberIDs(ctx context.Context, guildID uuid.UUID) ([]uuid.
 	return ids, rows.Err()
 }
 
-// ---------------------------------------------------------------------------
-// Events
-// ---------------------------------------------------------------------------
-
 // stamp fills in the envelope fields the hub would otherwise generate, so an
 // event carries one identity even if it is fanned out to many clients.
 func stamp(ev *streamv1.ServerEvent) *streamv1.ServerEvent {
@@ -947,10 +923,6 @@ func (s *Service) broadcastToChannel(channelID uuid.UUID, ev *streamv1.ServerEve
 	}
 	s.hub.BroadcastToRoom(channelID.String(), ev)
 }
-
-// ---------------------------------------------------------------------------
-// Parsing
-// ---------------------------------------------------------------------------
 
 // callerID reads the authenticated user from the context. Every RPC in this
 // package is authenticated, so an empty identity is Unauthorized rather than an

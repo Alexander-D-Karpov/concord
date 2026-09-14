@@ -95,10 +95,8 @@ func (h *Handler) ListDMChannels(ctx context.Context, req *dmv1.ListDMChannelsRe
 
 	protoChannels := make([]*dmv1.DMChannel, len(channels))
 	for i, ch := range channels {
-		// Populate channel basic info
 		p := dmChannelToProto(ch.Channel)
 
-		// IMPORTANT: Manually populate the participant info from the query result
 		p.Participants = []*dmv1.DMParticipant{
 			{
 				UserId:      ch.OtherUserID.String(),

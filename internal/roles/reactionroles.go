@@ -119,10 +119,6 @@ func NewReactionRoleService(svc *Service) *ReactionRoleService {
 	return &ReactionRoleService{roles: svc}
 }
 
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
-
 // ConfigureReactionRole binds an emoji on a message to a role.
 //
 // Authorization is two independent questions, both asked here:
@@ -283,10 +279,6 @@ func (s *ReactionRoleService) ListReactionRoles(ctx context.Context, guildIDRaw 
 	return out, rows.Err()
 }
 
-// ---------------------------------------------------------------------------
-// Dispatch — the entry points internal/chat calls
-// ---------------------------------------------------------------------------
-
 // OnReactionAdded applies the reaction-role binding for (messageID, emoji), if
 // there is one.
 //
@@ -433,10 +425,6 @@ func (s *ReactionRoleService) clearSiblings(
 	return stale, stderrors.Join(errs...)
 }
 
-// ---------------------------------------------------------------------------
-// Storage
-// ---------------------------------------------------------------------------
-
 // bindingColumns is the shared SELECT list, kept in one place so every query
 // stays in step with scanBinding.
 const bindingColumns = `
@@ -527,10 +515,6 @@ func (s *ReactionRoleService) lookup(
 	}
 	return b, nil
 }
-
-// ---------------------------------------------------------------------------
-// Parsing and validation
-// ---------------------------------------------------------------------------
 
 // configurer reads a binding's configuring administrator, yielding uuid.Nil when
 // the account is gone. AuthorizeRoleGrant turns uuid.Nil into a refusal, so a
