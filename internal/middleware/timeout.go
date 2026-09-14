@@ -36,12 +36,10 @@ func TimeoutInterceptor(defaultTimeout time.Duration) grpc.UnaryServerIntercepto
 	) (interface{}, error) {
 		timeout := defaultTimeout
 
-		// Check if this method needs a longer timeout
 		if customTimeout, exists := longTimeoutMethods[info.FullMethod]; exists {
 			timeout = customTimeout
 		}
 
-		// Skip timeout for health checks
 		if strings.Contains(info.FullMethod, "Health") {
 			timeout = 5 * time.Second
 		}
