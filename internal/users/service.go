@@ -217,7 +217,6 @@ func (s *Service) decoratePublicUserStatus(user *User) {
 	user.Invisible = false
 }
 
-// decoratePublicUsersStatus applies decoratePublicUserStatus to each user in the slice.
 func (s *Service) decoratePublicUsersStatus(users []*User) {
 	for _, user := range users {
 		s.decoratePublicUserStatus(user)

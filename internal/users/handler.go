@@ -17,7 +17,6 @@ type Handler struct {
 	service *Service
 }
 
-// NewHandler returns a Handler backed by the given Service.
 func NewHandler(service *Service) *Handler {
 	return &Handler{service: service}
 }
@@ -391,7 +390,6 @@ func toProtoCustomStatus(c *CustomStatus) *usersv1.CustomStatus {
 	return out
 }
 
-// toProtoConnection maps a domain Connection to protobuf.
 func toProtoConnection(c *Connection) *usersv1.UserConnection {
 	if c == nil {
 		return &usersv1.UserConnection{}
@@ -436,7 +434,6 @@ func toProtoUser(user *User) *commonv1.User {
 	return proto
 }
 
-// toProtoAvatarEntry maps a domain UserAvatar to its protobuf AvatarEntry.
 func toProtoAvatarEntry(av *UserAvatar) *commonv1.AvatarEntry {
 	return &commonv1.AvatarEntry{
 		Id:               av.ID.String(),
