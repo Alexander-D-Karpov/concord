@@ -12,6 +12,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
 	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/Alexander-D-Karpov/concord/internal/perms"
+	"github.com/Alexander-D-Karpov/concord/internal/users"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -27,12 +28,13 @@ import (
 // perms is the one dependency that is NOT optional: with no checker installed
 // every permission-gated method is refused. See SetPermissionChecker.
 type Service struct {
-	repo  *Repository
-	hub   *events.Hub
-	cache *cache.AsidePattern
-	audit AuditLogger
-	voice VoiceEvictor
-	perms perms.Checker
+	repo     *Repository
+	hub      *events.Hub
+	cache    *cache.AsidePattern
+	audit    AuditLogger
+	voice    VoiceEvictor
+	presence users.PresenceLookup
+	perms    perms.Checker
 
 	// The two onboarding collaborators (see onboarding.go). roleAuth is nil until
 	// SetRoleAuthority is called, which refuses every auto-role and screening
@@ -402,8 +404,16 @@ func (s *Service) UpdateGuild(
 	if discoverySummary != nil {
 		g.DiscoverySummary = *discoverySummary
 	}
+	// Each of these must name a channel of THIS guild. The columns are plain
+	// foreign keys to channels(id) with no guild predicate, so without this check
+	// an admin could point their system, rules or AFK channel at a channel in a
+	// guild they have no rights in -- and the welcome poster, which sends as the
+	// guild owner, would then post there.
 	if systemChannelID != nil {
 		if g.SystemChannelID, err = optionalUUID(*systemChannelID, "system_channel_id"); err != nil {
+			return nil, err
+		}
+		if err := s.requireOwnChannel(ctx, g.ID, g.SystemChannelID); err != nil {
 			return nil, err
 		}
 	}
@@ -411,9 +421,15 @@ func (s *Service) UpdateGuild(
 		if g.RulesChannelID, err = optionalUUID(*rulesChannelID, "rules_channel_id"); err != nil {
 			return nil, err
 		}
+		if err := s.requireOwnChannel(ctx, g.ID, g.RulesChannelID); err != nil {
+			return nil, err
+		}
 	}
 	if afkChannelID != nil {
 		if g.AFKChannelID, err = optionalUUID(*afkChannelID, "afk_channel_id"); err != nil {
+			return nil, err
+		}
+		if err := s.requireOwnChannel(ctx, g.ID, g.AFKChannelID); err != nil {
 			return nil, err
 		}
 	}
@@ -820,6 +836,10 @@ func (s *Service) ListGuildMembers(ctx context.Context, guildID string, limit in
 		next = members[len(members)-1].UserID.String()
 	}
 
+	for _, m := range members {
+		s.resolveMemberStatus(m)
+	}
+
 	return members, next, nil
 }
 
@@ -835,7 +855,12 @@ func (s *Service) GetGuildMember(ctx context.Context, guildID, userID string) (*
 		return nil, err
 	}
 
-	return s.repo.GetMember(ctx, cc.guild.ID, targetUUID)
+	member, err := s.repo.GetMember(ctx, cc.guild.ID, targetUUID)
+	if err != nil {
+		return nil, err
+	}
+	s.resolveMemberStatus(member)
+	return member, nil
 }
 
 // KickMember removes a member from a guild without banning them — they may rejoin

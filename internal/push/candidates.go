@@ -17,8 +17,17 @@ import (
 type Candidate struct {
 	// UserID is the potential recipient.
 	UserID uuid.UUID
-	// Online mirrors users.status = 'online'; it gates @here.
+	// Online reports whether the recipient is actually connected; it gates @here.
+	//
+	// It is resolved from live presence, not from users.status. That column holds
+	// the status *preference* and migration 020 defaults it to 'online', so
+	// reading it directly made every member count as online and @here behave
+	// identically to @everyone.
 	Online bool
+
+	// StatusPreference is the raw users.status column, kept only so the caller
+	// can combine it with presence. Not a displayable status.
+	StatusPreference string
 	// Blocked is true when a block exists in either direction between this
 	// member and the message author.
 	Blocked bool
@@ -118,7 +127,7 @@ WITH mentioned_roles AS (
     WHERE message_id = $3 AND mention_type = 'role' AND role_id IS NOT NULL
 )
 SELECT cm.user_id,
-       COALESCE(u.status, 'offline') = 'online',
+       COALESCE(u.status, 'offline'),
        EXISTS (SELECT 1 FROM blocked_users b
                WHERE (b.blocker_id = cm.user_id AND b.blocked_id = $2)
                   OR (b.blocker_id = $2 AND b.blocked_id = cm.user_id)),
@@ -181,7 +190,7 @@ func (r *NotifyRepository) ListCandidates(ctx context.Context, q FanoutQuery) ([
 			guildDefault                      string
 		)
 		if err := rows.Scan(
-			&c.UserID, &c.Online, &c.Blocked, &c.MentionsRole, &c.MentionsUser,
+			&c.UserID, &c.StatusPreference, &c.Blocked, &c.MentionsRole, &c.MentionsUser,
 			&chLevel, &chMute, &chSuppress,
 			&gLevel, &gMute, &gSuppress,
 			&udLevel, &udMute, &udSuppress,

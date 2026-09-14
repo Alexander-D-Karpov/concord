@@ -334,3 +334,30 @@ func (pm *PresenceManager) getFriendsList(ctx context.Context, userID uuid.UUID)
 func (pm *PresenceManager) Refresh(ctx context.Context, userID uuid.UUID) {
 	pm.broadcastStatus(ctx, userID, true)
 }
+
+// PresenceLookup reports a user's live in-memory presence.
+//
+// It exists so packages that join users.status in their own SQL can finish the
+// job correctly. That column holds the status *preference*, not the effective
+// status, and migration 020 defaults it to 'online' -- so a package that returns
+// it raw reports every member as online whether or not they are connected.
+// Combine it with this lookup through EffectiveStatus.
+//
+// *PresenceManager satisfies it.
+type PresenceLookup interface {
+	// GetStatus returns the user's live presence, or StatusOffline when unknown.
+	GetStatus(userID uuid.UUID) string
+}
+
+// ResolveStatus combines a stored status preference with live presence.
+//
+// It is a nil-safe convenience over EffectiveStatus for callers that hold an
+// optional PresenceLookup: with no lookup wired, presence is unknown, and the
+// honest answer is offline rather than the preference.
+func ResolveStatus(lookup PresenceLookup, userID uuid.UUID, preference string) string {
+	presence := StatusOffline
+	if lookup != nil {
+		presence = lookup.GetStatus(userID)
+	}
+	return EffectiveStatus(preference, presence)
+}

@@ -70,7 +70,7 @@
 //
 // Caching is active only when built with NewRepositoryWithCache, and covers the
 // guild record and its settings. Member reads are deliberately uncached: a Member
-// carries the user's live presence (users.status), which a five-minute cache would
+// carries presence-derived status, which a five-minute cache would
 // serve stale.
 //
 // guilds.member_count is maintained by the trg_guild_member_count trigger. Read it;

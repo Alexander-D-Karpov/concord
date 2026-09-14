@@ -277,13 +277,18 @@ func run() error {
 	// outage rather than a silent authorization bypass.
 	permsService := perms.NewService(database.Pool, cacheClient)
 	rolesService := roles.NewService(database.Pool, permsService, eventsHub)
+	rolesService.SetPresence(presenceManager)
 	rolesHandler := roles.NewHandler(rolesService)
 
 	guildsService := guilds.NewService(guildsRepo, eventsHub, aside)
 	guildsService.SetPermissionChecker(permsService)
+	// users.status is a preference, not an effective status; without live presence
+	// every member renders as online. See users.ResolveStatus.
+	guildsService.SetPresence(presenceManager)
 	guildsHandler := guilds.NewHandler(guildsService)
 	channelsService := channels.NewService(channelsRepo, eventsHub, aside)
 	channelsService.SetPermissionChecker(permsService)
+	channelsService.SetPresence(presenceManager)
 	channelsHandler := channels.NewHandler(channelsService)
 	// CreateGuild seeds a text and a voice channel; this lets its response carry
 	// them so a client is not forced into a follow-up call to find where to post.
@@ -430,6 +435,10 @@ func run() error {
 		// without these the fan-out silently ignores both.
 		pushNotifier.SetBlockChecker(blockCheckerAdapter{blocksService})
 		pushNotifier.SetEveryoneLimiter(push.NewLocalEveryoneLimiter(everyonePingsPerMinute))
+		// @here must reach people who are actually connected. Without this it read
+		// the status preference column, which defaults to 'online' for everyone,
+		// making @here a synonym for @everyone.
+		pushNotifier.SetPresence(presenceManager)
 		chatService.SetPusher(pushNotifier)
 		dmService.SetPusher(pushNotifier)
 		logger.Info("push notifications enabled", zap.Int("providers", len(senders)))

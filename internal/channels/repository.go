@@ -77,7 +77,8 @@ func (c *Channel) IsVoice() bool {
 // permission checker, never for a row of this type.
 //
 // Nickname and AvatarURL are the per-guild overrides and are nil when unset;
-// Status and LastReadMessageID are joined in from the users and room_read_status
+// Status is the users.status PREFERENCE (see memberColumns) and
+// LastReadMessageID are joined in from the users and room_read_status
 // tables.
 type Member struct {
 	ChannelID         uuid.UUID
@@ -519,6 +520,10 @@ func (r *Repository) IsMember(ctx context.Context, channelID, userID uuid.UUID) 
 const memberColumns = `
 	cm.room_id, cm.guild_id, cm.user_id, cm.nickname, cm.avatar_url,
 	COALESCE(u.status, 'offline'), cm.joined_at, COALESCE(rs.last_read_message_id, 0)`
+
+// Member.Status as scanned here is the users.status PREFERENCE column, not an
+// effective status. Service.resolveMemberStatus combines it with live presence
+// before anything renders it; see internal/users.ResolveStatus.
 
 // memberFrom is the shared FROM/JOIN clause for membership reads: the view for
 // visibility, users for presence, room_read_status for the unread cursor.

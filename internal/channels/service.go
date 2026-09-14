@@ -10,6 +10,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/infra/cache"
 	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/Alexander-D-Karpov/concord/internal/perms"
+	"github.com/Alexander-D-Karpov/concord/internal/users"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -28,10 +29,11 @@ const defaultVoiceBitrate = 64000
 // perms is the one dependency that is not optional: with no checker installed
 // every method that reads or writes a channel is refused.
 type Service struct {
-	repo  *Repository
-	hub   *events.Hub
-	cache *cache.AsidePattern
-	perms perms.Checker
+	repo     *Repository
+	hub      *events.Hub
+	cache    *cache.AsidePattern
+	perms    perms.Checker
+	presence users.PresenceLookup
 }
 
 // NewService assembles the channels Service; a nil aside disables list cache

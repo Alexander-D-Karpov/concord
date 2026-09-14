@@ -13,6 +13,7 @@ import (
 	"github.com/Alexander-D-Karpov/concord/internal/events"
 	"github.com/Alexander-D-Karpov/concord/internal/permissions"
 	"github.com/Alexander-D-Karpov/concord/internal/perms"
+	"github.com/Alexander-D-Karpov/concord/internal/users"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,10 +27,11 @@ import (
 // authorization layer — the hierarchy and "cannot grant what you lack" rules
 // documented on the package — plus cache invalidation and event fan-out.
 type Service struct {
-	pool  *pgxpool.Pool
-	perms *perms.Service
-	repo  *perms.Repository
-	hub   *events.Hub
+	pool     *pgxpool.Pool
+	perms    *perms.Service
+	repo     *perms.Repository
+	hub      *events.Hub
+	presence users.PresenceLookup
 }
 
 // NewService builds the roles service over an existing perms.Service, reusing
@@ -858,6 +860,10 @@ func (s *Service) loadMember(ctx context.Context, guildID, userID uuid.UUID) (*M
 	if err != nil {
 		return nil, errors.Internal("failed to load member", err)
 	}
+
+	// users.status is the preference column; combine it with live presence so a
+	// member who is not connected does not read as online.
+	m.Status = users.ResolveStatus(s.presence, userID, m.Status)
 
 	ids, err := s.repo.ListMemberRoleIDs(ctx, guildID, userID)
 	if err != nil {

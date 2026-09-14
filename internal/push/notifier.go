@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Alexander-D-Karpov/concord/internal/push/notify"
+	"github.com/Alexander-D-Karpov/concord/internal/users"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
@@ -106,14 +107,24 @@ func (o NotifyOptions) blockRecheckMax() int {
 // per-recipient path falls back to the legacy MuteChecker. That is what lets the
 // composition root adopt this incrementally.
 type Notifier struct {
-	mute    MuteChecker
-	repo    *NotifyRepository
-	disp    *Dispatcher
-	logger  *zap.Logger
-	opts    NotifyOptions
-	blocks  BlockChecker
-	limiter EveryoneLimiter
+	mute     MuteChecker
+	repo     *NotifyRepository
+	disp     *Dispatcher
+	logger   *zap.Logger
+	opts     NotifyOptions
+	blocks   BlockChecker
+	limiter  EveryoneLimiter
+	presence users.PresenceLookup
 }
+
+// SetPresence installs the live-presence lookup used to decide who counts as
+// online for @here.
+//
+// Without it every recipient resolves to offline, so @here reaches nobody. That
+// is the safe direction: the previous behaviour read the status *preference*
+// column, which defaults to 'online' for everyone, making @here a synonym for
+// @everyone.
+func (n *Notifier) SetPresence(p users.PresenceLookup) { n.presence = p }
 
 // NewNotifier builds a Notifier with only the legacy per-recipient mute check.
 //
@@ -230,7 +241,7 @@ func (n *Notifier) NotifyRoomMessage(ctx context.Context, m RoomMessage) []uuid.
 			MentionsHere:     here,
 			MentionsEveryone: everyone,
 			AuthorBlocked:    c.Blocked,
-			RecipientOnline:  c.Online,
+			RecipientOnline:  n.isOnline(c),
 		})
 		if !ok {
 			dropped[reason]++
@@ -387,7 +398,7 @@ func (n *Notifier) PushRoomMessage(ctx context.Context, userID, roomID uuid.UUID
 			MentionsUser:    c.MentionsUser,
 			MentionsRole:    c.MentionsRole,
 			AuthorBlocked:   c.Blocked,
-			RecipientOnline: c.Online,
+			RecipientOnline: n.isOnline(c),
 		})
 		if !ok {
 			n.logger.Debug("notify: room push skipped", zap.String("reason", string(reason)))
@@ -463,4 +474,10 @@ func (n *Notifier) legacyMuted(ctx context.Context, userID uuid.UUID, roomID, ch
 		return false
 	}
 	return muted
+}
+
+// isOnline reports whether a candidate is actually connected, combining their
+// stored preference with live presence.
+func (n *Notifier) isOnline(c Candidate) bool {
+	return users.ResolveStatus(n.presence, c.UserID, c.StatusPreference) == users.StatusOnline
 }

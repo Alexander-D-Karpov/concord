@@ -56,7 +56,9 @@ type Guild struct {
 // just reports what the member holds.
 //
 // Nickname and AvatarURL are per-guild overrides and are nil when unset; Status is
-// joined in from the users table, so it is live presence rather than stored
+// joined in from the users table as the status PREFERENCE, not an effective
+// status -- Service.resolveMemberStatus combines it with live presence before
+// anything renders it. It is not stored
 // membership state. TimeoutUntil is nil unless the member is currently timed out.
 type Member struct {
 	GuildID      uuid.UUID
@@ -85,7 +87,7 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 
 // NewRepositoryWithCache builds a guilds Repository that caches guild records and
 // guild settings; mutations invalidate the affected keys. Member reads stay
-// uncached on purpose — a Member carries live presence.
+// uncached on purpose — a Member carries presence-derived status.
 func NewRepositoryWithCache(pool *pgxpool.Pool, c *cache.Cache) *Repository {
 	return &Repository{pool: pool, cache: c}
 }
@@ -628,7 +630,7 @@ func (r *Repository) RemoveMember(ctx context.Context, guildID, userID uuid.UUID
 }
 
 // memberColumns is the shared SELECT list for a membership joined with the user's
-// live presence and the ids of the roles they hold.
+// their status preference and the ids of the roles they hold.
 //
 // The roles arrive as a correlated ARRAY subquery rather than a join, because a
 // join would multiply the membership row once per role and force every caller to
@@ -691,7 +693,8 @@ const (
 	maxPageSize = 200
 )
 
-// ListMembers returns a page of a guild's members joined with live presence,
+// ListMembers returns a page of a guild's members joined with their status
+// preference (resolved against live presence by the service),
 // ordered by user id. Pagination is keyset on user_id (pass the last id of the
 // previous page as cursor), so members joining or leaving mid-scan cannot shift a
 // page. limit <= 0 uses defaultPageSize and anything above maxPageSize is clamped.
