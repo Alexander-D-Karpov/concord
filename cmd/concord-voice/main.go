@@ -92,12 +92,10 @@ func run() error {
 		zap.String("region", cfg.Voice.Region),
 	)
 
-	// Initialize core components
 	jwtManager := jwt.NewManager(cfg.Auth.JWTSecret, cfg.Auth.VoiceJWTSecret)
 	sessionManager := session.NewManager()
 	roomManager := room.NewManager()
 
-	// Metrics and health
 	metrics := telemetry.NewMetrics(logger)
 	telemetryLogger := telemetry.NewLogger(logger)
 
@@ -120,7 +118,6 @@ func run() error {
 		return nil
 	})
 
-	// Create UDP server pool
 	udpPort := cfg.Voice.UDPPortStart
 	portCount := cfg.Voice.UDPPortCount
 	if portCount <= 0 {
@@ -166,7 +163,6 @@ func run() error {
 	// egress socket so it can still forward to UDP peers.
 	voiceRouter.SetDefaultConn(udpPool.PrimaryConn())
 
-	// Create control server for registry communication
 	controlServer := control.NewServer(
 		sessionManager,
 		logger,
@@ -176,7 +172,6 @@ func run() error {
 		1000,
 	)
 
-	// Compute advertised addresses
 	ctx := context.Background()
 	advertised := netinfo.ComputeAdvertised(
 		ctx,
@@ -242,13 +237,11 @@ func run() error {
 		}
 	}
 
-	// Create cancellable context for graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	errChan := make(chan error, 4)
 
-	// Start UDP server
 	go func() {
 		logger.Info("starting UDP pool", zap.Int("start_port", cfg.Voice.UDPPortStart), zap.Int("count", portCount))
 		if err := udpPool.Start(ctx); err != nil {
@@ -274,7 +267,6 @@ func run() error {
 		}()
 	}
 
-	// Start control server
 	go func() {
 		logger.Info("starting control server", zap.Int("port", cfg.Voice.ControlPort))
 		if err := controlServer.Start(ctx, cfg.Voice.ControlPort); err != nil {
@@ -282,7 +274,6 @@ func run() error {
 		}
 	}()
 
-	// Start metrics server
 	go func() {
 		logger.Info("starting metrics server", zap.Int("port", 9101))
 		if err := metrics.Start(ctx, 9101, "/metrics"); err != nil {
@@ -290,7 +281,6 @@ func run() error {
 		}
 	}()
 
-	// Start health server
 	go func() {
 		logger.Info("starting health server", zap.Int("port", 8082))
 		if err := healthServer.Start(ctx, 8082, "/health"); err != nil {
@@ -333,7 +323,7 @@ func run() error {
 			case <-statsTicker.C:
 				now := time.Now()
 				sessions := sessionManager.GetAllSessions()
-				rooms := sessionManager.GetAllRooms() // session manager's room tracking
+				rooms := sessionManager.GetAllRooms()
 				metrics.SetActiveSessions(int32(len(sessions)))
 				metrics.SetActiveRooms(int32(len(rooms)))
 
@@ -378,7 +368,6 @@ func run() error {
 		}
 	}()
 
-	// Wait for shutdown signal
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
@@ -394,13 +383,10 @@ func run() error {
 	logging.ClearStatus()
 	logger.Info("shutting down gracefully...")
 
-	// Stop accepting new connections
 	cancel()
 
-	// Stop router
 	voiceRouter.Stop()
 
-	// Stop registrar
 	if registrar != nil {
 		registrar.Stop()
 	}
