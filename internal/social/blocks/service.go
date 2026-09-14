@@ -90,7 +90,6 @@ func (r *Relation) ExcludedIDs() map[string]struct{} {
 	return out
 }
 
-// relationCacheKey returns the Redis key holding userID's relation.
 func relationCacheKey(userID uuid.UUID) string {
 	return fmt.Sprintf("blocks:rel:%s", userID.String())
 }

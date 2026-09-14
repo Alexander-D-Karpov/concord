@@ -69,7 +69,6 @@ type Service struct {
 	blobs    BlobStore
 }
 
-// NewService constructs the features Service from its dependencies.
 func NewService(repo *Repository, hub *events.Hub, sf *infra.SnowflakeGenerator, logger *zap.Logger, gif gifprovider.Provider) *Service {
 	return &Service{repo: repo, hub: hub, snowflake: sf, logger: logger, gifProvider: gif}
 }
@@ -1320,7 +1319,6 @@ func isPermanent(err error) bool {
 	return errors.IsForbidden(err) || errors.IsBadRequest(err) || errors.IsNotFound(err)
 }
 
-// uuidsToStrings renders an id list for the wire.
 func uuidsToStrings(ids []uuid.UUID) []string {
 	if len(ids) == 0 {
 		return nil
@@ -1332,7 +1330,6 @@ func uuidsToStrings(ids []uuid.UUID) []string {
 	return out
 }
 
-// attachmentsToProto renders stored attachment metadata on the wire.
 func attachmentsToProto(atts []SendAttachment) []*commonv1.MessageAttachment {
 	if len(atts) == 0 {
 		return nil

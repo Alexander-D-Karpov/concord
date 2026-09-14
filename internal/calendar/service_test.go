@@ -33,7 +33,6 @@ func (p *recordingPublisher) PublishToUsers(_ context.Context, userIDs []uuid.UU
 	p.audience = append(p.audience, append([]uuid.UUID(nil), userIDs...))
 }
 
-// count returns how many events have been published so far.
 func (p *recordingPublisher) count() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()

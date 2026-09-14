@@ -493,8 +493,6 @@ func (r *Repository) InvalidateCacheFor(ctx context.Context, userID uuid.UUID, h
 	)
 }
 
-// --- Account deletion ---
-
 // GracePeriod is how long a deleted account stays recoverable before the purger
 // may anonymise it. Fourteen days is long enough to cover a holiday and a
 // forgotten password reset, which are the two realistic "I changed my mind" paths.
@@ -572,8 +570,6 @@ func (r *Repository) DeleteRefreshTokens(ctx context.Context, id uuid.UUID) erro
 	_, err := r.pool.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, id)
 	return err
 }
-
-// --- Avatar History ---
 
 // CreateUserAvatar inserts a new avatar history entry, assigning a random ID if
 // unset and populating CreatedAt from the DB.
@@ -718,8 +714,6 @@ func (r *Repository) GetStatusPreference(ctx context.Context, userID uuid.UUID) 
 	}
 }
 
-// --- Profile ---
-
 // UpdateProfileDetails writes the profile fields that UpdateUserProfile owns and
 // invalidates the cached user record. Every argument is applied unconditionally,
 // so the caller is responsible for having merged partial input over the current
@@ -821,8 +815,6 @@ func (r *Repository) AreFriends(ctx context.Context, a, b uuid.UUID) (bool, erro
 	`, a, b).Scan(&exists)
 	return exists, err
 }
-
-// --- Connected accounts ---
 
 // connectionColumns is the SELECT column list matching scanConnection's order.
 const connectionColumns = `id, user_id, provider, external_id, display_name, profile_url, verified, visible, created_at`

@@ -103,7 +103,6 @@ func (f *fixture) stranger(t *testing.T) uuid.UUID {
 	return testutil.SeedUser(t, f.pool, "stranger-"+uuid.NewString()[:8])
 }
 
-// column returns the fixture board's column with the given name.
 func (f *fixture) column(t *testing.T, name string) *Column {
 	t.Helper()
 	for _, c := range f.columns {
@@ -190,7 +189,6 @@ func (f *fixture) reloadCard(t *testing.T, id uuid.UUID) *Card {
 	return card
 }
 
-// columnExists reports whether a column row is still present.
 func (f *fixture) columnExists(t *testing.T, id uuid.UUID) bool {
 	t.Helper()
 	var exists bool
@@ -272,7 +270,6 @@ func (s *recordingSink) PublishToUser(_ context.Context, userID uuid.UUID, ev *t
 	s.users = append(s.users, userID)
 }
 
-// reset drops everything recorded so far.
 func (s *recordingSink) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

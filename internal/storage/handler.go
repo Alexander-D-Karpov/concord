@@ -14,7 +14,6 @@ type Handler struct {
 	logger  *zap.Logger
 }
 
-// NewHandler returns a Handler that serves files from the given Storage.
 func NewHandler(service *Storage, logger *zap.Logger) *Handler {
 	return &Handler{
 		service: service,

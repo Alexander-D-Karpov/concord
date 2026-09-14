@@ -22,16 +22,10 @@ type Handler struct {
 // the proto would only surface at server registration, at runtime.
 var _ tasksv1.TasksServiceServer = (*Handler)(nil)
 
-// NewHandler constructs the TasksService handler.
 func NewHandler(service *Service) *Handler {
 	return &Handler{service: service}
 }
 
-// ---------------------------------------------------------------------------
-// Boards
-// ---------------------------------------------------------------------------
-
-// CreateBoard handles the CreateBoard RPC.
 func (h *Handler) CreateBoard(ctx context.Context, req *tasksv1.CreateBoardRequest) (*tasksv1.TaskBoard, error) {
 	board, err := h.service.CreateBoard(ctx, req.GuildId, req.Name, req.Description)
 	if err != nil {
@@ -54,7 +48,6 @@ func (h *Handler) GetBoard(ctx context.Context, req *tasksv1.GetBoardRequest) (*
 	}, nil
 }
 
-// ListBoards handles the ListBoards RPC.
 func (h *Handler) ListBoards(ctx context.Context, req *tasksv1.ListBoardsRequest) (*tasksv1.ListBoardsResponse, error) {
 	boards, err := h.service.ListBoards(ctx, req.GuildId)
 	if err != nil {
@@ -77,7 +70,6 @@ func (h *Handler) UpdateBoard(ctx context.Context, req *tasksv1.UpdateBoardReque
 	return toProtoBoard(board), nil
 }
 
-// DeleteBoard handles the DeleteBoard RPC.
 func (h *Handler) DeleteBoard(ctx context.Context, req *tasksv1.DeleteBoardRequest) (*tasksv1.EmptyResponse, error) {
 	if err := h.service.DeleteBoard(ctx, req.BoardId); err != nil {
 		return nil, errors.ToGRPCError(err)
@@ -85,11 +77,6 @@ func (h *Handler) DeleteBoard(ctx context.Context, req *tasksv1.DeleteBoardReque
 	return &tasksv1.EmptyResponse{}, nil
 }
 
-// ---------------------------------------------------------------------------
-// Columns
-// ---------------------------------------------------------------------------
-
-// ListColumns handles the ListColumns RPC.
 func (h *Handler) ListColumns(ctx context.Context, req *tasksv1.ListColumnsRequest) (*tasksv1.ListColumnsResponse, error) {
 	columns, err := h.service.ListColumns(ctx, req.BoardId)
 	if err != nil {
@@ -98,7 +85,6 @@ func (h *Handler) ListColumns(ctx context.Context, req *tasksv1.ListColumnsReque
 	return &tasksv1.ListColumnsResponse{Columns: toProtoColumns(columns)}, nil
 }
 
-// CreateColumn handles the CreateColumn RPC.
 func (h *Handler) CreateColumn(ctx context.Context, req *tasksv1.CreateColumnRequest) (*tasksv1.TaskColumn, error) {
 	p, err := placementFrom(req.AfterColumnId, "after_column_id")
 	if err != nil {
@@ -111,7 +97,6 @@ func (h *Handler) CreateColumn(ctx context.Context, req *tasksv1.CreateColumnReq
 	return toProtoColumn(col), nil
 }
 
-// UpdateColumn handles the UpdateColumn RPC.
 func (h *Handler) UpdateColumn(ctx context.Context, req *tasksv1.UpdateColumnRequest) (*tasksv1.TaskColumn, error) {
 	col, err := h.service.UpdateColumn(ctx, req.ColumnId, stringPtr(req.Name))
 	if err != nil {
@@ -137,7 +122,6 @@ func (h *Handler) MoveColumn(ctx context.Context, req *tasksv1.MoveColumnRequest
 	return toProtoColumn(col), nil
 }
 
-// DeleteColumn handles the DeleteColumn RPC.
 func (h *Handler) DeleteColumn(ctx context.Context, req *tasksv1.DeleteColumnRequest) (*tasksv1.EmptyResponse, error) {
 	if err := h.service.DeleteColumn(ctx, req.ColumnId, stringPtr(req.MoveCardsTo)); err != nil {
 		return nil, errors.ToGRPCError(err)
@@ -145,11 +129,6 @@ func (h *Handler) DeleteColumn(ctx context.Context, req *tasksv1.DeleteColumnReq
 	return &tasksv1.EmptyResponse{}, nil
 }
 
-// ---------------------------------------------------------------------------
-// Cards
-// ---------------------------------------------------------------------------
-
-// CreateCard handles the CreateCard RPC.
 func (h *Handler) CreateCard(ctx context.Context, req *tasksv1.CreateCardRequest) (*tasksv1.TaskCard, error) {
 	p, err := placementFrom(req.AfterCardId, "after_card_id")
 	if err != nil {
@@ -171,7 +150,6 @@ func (h *Handler) CreateCard(ctx context.Context, req *tasksv1.CreateCardRequest
 	return toProtoCard(card), nil
 }
 
-// GetCard handles the GetCard RPC.
 func (h *Handler) GetCard(ctx context.Context, req *tasksv1.GetCardRequest) (*tasksv1.TaskCard, error) {
 	card, err := h.service.GetCard(ctx, req.CardId)
 	if err != nil {
@@ -209,7 +187,6 @@ func (h *Handler) UpdateCard(ctx context.Context, req *tasksv1.UpdateCardRequest
 	return toProtoCard(card), nil
 }
 
-// MoveCard handles the MoveCard RPC.
 func (h *Handler) MoveCard(ctx context.Context, req *tasksv1.MoveCardRequest) (*tasksv1.TaskCard, error) {
 	p, err := placementFrom(req.AfterCardId, "after_card_id")
 	if err != nil {
@@ -222,7 +199,6 @@ func (h *Handler) MoveCard(ctx context.Context, req *tasksv1.MoveCardRequest) (*
 	return toProtoCard(card), nil
 }
 
-// DeleteCard handles the DeleteCard RPC.
 func (h *Handler) DeleteCard(ctx context.Context, req *tasksv1.DeleteCardRequest) (*tasksv1.EmptyResponse, error) {
 	if err := h.service.DeleteCard(ctx, req.CardId); err != nil {
 		return nil, errors.ToGRPCError(err)
@@ -230,7 +206,6 @@ func (h *Handler) DeleteCard(ctx context.Context, req *tasksv1.DeleteCardRequest
 	return &tasksv1.EmptyResponse{}, nil
 }
 
-// AssignCard handles the AssignCard RPC.
 func (h *Handler) AssignCard(ctx context.Context, req *tasksv1.AssignCardRequest) (*tasksv1.TaskCard, error) {
 	card, err := h.service.AssignCard(ctx, req.CardId, req.UserIds)
 	if err != nil {
@@ -239,7 +214,6 @@ func (h *Handler) AssignCard(ctx context.Context, req *tasksv1.AssignCardRequest
 	return toProtoCard(card), nil
 }
 
-// UnassignCard handles the UnassignCard RPC.
 func (h *Handler) UnassignCard(ctx context.Context, req *tasksv1.UnassignCardRequest) (*tasksv1.TaskCard, error) {
 	card, err := h.service.UnassignCard(ctx, req.CardId, req.UserIds)
 	if err != nil {
@@ -247,10 +221,6 @@ func (h *Handler) UnassignCard(ctx context.Context, req *tasksv1.UnassignCardReq
 	}
 	return toProtoCard(card), nil
 }
-
-// ---------------------------------------------------------------------------
-// Wire conversion
-// ---------------------------------------------------------------------------
 
 // placementFrom reads an anchor wrapper into a Placement.
 //
@@ -291,7 +261,6 @@ func timePtr(ts *timestamppb.Timestamp) *time.Time {
 	return &t
 }
 
-// toProtoBoard converts a domain Board to the wire type.
 func toProtoBoard(b *Board) *tasksv1.TaskBoard {
 	if b == nil {
 		return nil
@@ -307,7 +276,6 @@ func toProtoBoard(b *Board) *tasksv1.TaskBoard {
 	}
 }
 
-// toProtoColumn converts a domain Column to the wire type.
 func toProtoColumn(c *Column) *tasksv1.TaskColumn {
 	if c == nil {
 		return nil

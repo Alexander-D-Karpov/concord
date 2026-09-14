@@ -242,7 +242,6 @@ func newRecordingStream() *recordingStream {
 	return &recordingStream{ch: make(chan *streamv1.ServerEvent, 64)}
 }
 
-// Send records one delivered event.
 func (r *recordingStream) Send(e *streamv1.ServerEvent) error {
 	r.ch <- e
 	return nil
@@ -251,7 +250,6 @@ func (r *recordingStream) Send(e *streamv1.ServerEvent) error {
 // Context returns a background context; the hub only uses it for cancellation.
 func (r *recordingStream) Context() context.Context { return context.Background() }
 
-// count reports how many events are waiting to be inspected.
 func (r *recordingStream) count() int { return len(r.ch) }
 
 // drainLastStatus consumes every buffered event and returns the status carried by

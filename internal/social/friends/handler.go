@@ -15,7 +15,6 @@ type Handler struct {
 	service *Service
 }
 
-// NewHandler returns a Handler backed by the given Service.
 func NewHandler(service *Service) *Handler {
 	return &Handler{service: service}
 }

@@ -15,7 +15,6 @@ import (
 // Candidate is one channel member plus every fact notify.Decide needs about
 // them, all produced by a single query.
 type Candidate struct {
-	// UserID is the potential recipient.
 	UserID uuid.UUID
 	// Online reports whether the recipient is actually connected; it gates @here.
 	//
@@ -42,7 +41,6 @@ type Candidate struct {
 
 // FanoutQuery selects the candidate set for one message.
 type FanoutQuery struct {
-	// ChannelID is the channel the message was posted in.
 	ChannelID uuid.UUID
 	// AuthorID is excluded from the result and is the other side of the block
 	// check.
@@ -58,7 +56,6 @@ type FanoutQuery struct {
 // FanoutMeta is the cheap pre-flight lookup that decides how expensive the real
 // fan-out is allowed to be.
 type FanoutMeta struct {
-	// GuildID owns the channel.
 	GuildID uuid.UUID
 	// MemberCount is guilds.member_count, maintained by the trigger added in
 	// migration 024. It is denormalized on purpose: counting guild_members on
@@ -78,7 +75,6 @@ type NotifyRepository struct {
 	pool *pgxpool.Pool
 }
 
-// NewNotifyRepository builds a NotifyRepository over pool.
 func NewNotifyRepository(pool *pgxpool.Pool) *NotifyRepository {
 	return &NotifyRepository{pool: pool}
 }

@@ -16,7 +16,6 @@ type Service struct {
 	logger *zap.Logger
 }
 
-// NewService builds a retention Service over the given pool.
 func NewService(pool *pgxpool.Pool, logger *zap.Logger) *Service {
 	return &Service{pool: pool, logger: logger}
 }

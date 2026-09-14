@@ -16,7 +16,6 @@ type Handler struct {
 	service *Service
 }
 
-// NewHandler constructs the CalendarService handler.
 func NewHandler(service *Service) *Handler {
 	return &Handler{service: service}
 }
@@ -26,7 +25,6 @@ func NewHandler(service *Service) *Handler {
 // RPC breaks this package's build, not the composition root's.
 var _ calendarv1.CalendarServiceServer = (*Handler)(nil)
 
-// CreateEvent handles the CreateEvent RPC.
 func (h *Handler) CreateEvent(ctx context.Context, req *calendarv1.CreateEventRequest) (*calendarv1.CalendarEvent, error) {
 	if req.GetGuildId() == "" {
 		return nil, errors.ToGRPCError(errors.BadRequest("guild_id is required"))
@@ -57,7 +55,6 @@ func (h *Handler) CreateEvent(ctx context.Context, req *calendarv1.CreateEventRe
 	return toProtoEvent(event), nil
 }
 
-// GetEvent handles the GetEvent RPC.
 func (h *Handler) GetEvent(ctx context.Context, req *calendarv1.GetEventRequest) (*calendarv1.CalendarEvent, error) {
 	if req.GetGuildId() == "" || req.GetEventId() == "" {
 		return nil, errors.ToGRPCError(errors.BadRequest("guild_id and event_id are required"))
@@ -102,7 +99,6 @@ func (h *Handler) UpdateEvent(ctx context.Context, req *calendarv1.UpdateEventRe
 	return toProtoEvent(event), nil
 }
 
-// DeleteEvent handles the DeleteEvent RPC.
 func (h *Handler) DeleteEvent(ctx context.Context, req *calendarv1.DeleteEventRequest) (*calendarv1.EmptyResponse, error) {
 	if req.GetGuildId() == "" || req.GetEventId() == "" {
 		return nil, errors.ToGRPCError(errors.BadRequest("guild_id and event_id are required"))
@@ -159,7 +155,6 @@ func (h *Handler) SetRsvp(ctx context.Context, req *calendarv1.SetRsvpRequest) (
 	return toProtoEvent(event), nil
 }
 
-// ListRsvps handles the ListRsvps RPC.
 func (h *Handler) ListRsvps(ctx context.Context, req *calendarv1.ListRsvpsRequest) (*calendarv1.ListRsvpsResponse, error) {
 	if req.GetGuildId() == "" || req.GetEventId() == "" {
 		return nil, errors.ToGRPCError(errors.BadRequest("guild_id and event_id are required"))
@@ -180,7 +175,6 @@ func (h *Handler) ListRsvps(ctx context.Context, req *calendarv1.ListRsvpsReques
 	return resp, nil
 }
 
-// UpdateOccurrence handles the UpdateOccurrence RPC.
 func (h *Handler) UpdateOccurrence(ctx context.Context, req *calendarv1.UpdateOccurrenceRequest) (*calendarv1.EventOccurrence, error) {
 	if req.GetGuildId() == "" || req.GetEventId() == "" {
 		return nil, errors.ToGRPCError(errors.BadRequest("guild_id and event_id are required"))
@@ -204,7 +198,6 @@ func (h *Handler) UpdateOccurrence(ctx context.Context, req *calendarv1.UpdateOc
 	return toProtoOccurrence(occ), nil
 }
 
-// CancelOccurrence handles the CancelOccurrence RPC.
 func (h *Handler) CancelOccurrence(ctx context.Context, req *calendarv1.CancelOccurrenceRequest) (*calendarv1.EmptyResponse, error) {
 	if req.GetGuildId() == "" || req.GetEventId() == "" {
 		return nil, errors.ToGRPCError(errors.BadRequest("guild_id and event_id are required"))
@@ -219,7 +212,6 @@ func (h *Handler) CancelOccurrence(ctx context.Context, req *calendarv1.CancelOc
 	return &calendarv1.EmptyResponse{}, nil
 }
 
-// RestoreOccurrence handles the RestoreOccurrence RPC.
 func (h *Handler) RestoreOccurrence(ctx context.Context, req *calendarv1.RestoreOccurrenceRequest) (*calendarv1.EmptyResponse, error) {
 	if req.GetGuildId() == "" || req.GetEventId() == "" {
 		return nil, errors.ToGRPCError(errors.BadRequest("guild_id and event_id are required"))

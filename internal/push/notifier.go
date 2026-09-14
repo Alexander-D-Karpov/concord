@@ -163,7 +163,6 @@ func (n *Notifier) SetEveryoneLimiter(l EveryoneLimiter) { n.limiter = l }
 
 // RoomMessage is one freshly created room message, as the fan-out sees it.
 type RoomMessage struct {
-	// ChannelID is where the message was posted.
 	ChannelID uuid.UUID
 	// MessageID is the snowflake of the stored message; the mention rows are
 	// read by it.
