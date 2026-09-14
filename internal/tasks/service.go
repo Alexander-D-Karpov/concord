@@ -184,7 +184,6 @@ func (s *Service) GetBoard(ctx context.Context, boardIDRaw string) (*BoardView, 
 	return &BoardView{Board: board, Columns: columns, Cards: cards}, nil
 }
 
-// ListBoards returns the guild's boards.
 func (s *Service) ListBoards(ctx context.Context, guildIDRaw string) ([]*Board, error) {
 	guildID, err := parseUUID(guildIDRaw, "guild_id")
 	if err != nil {
@@ -280,7 +279,6 @@ func (s *Service) ListColumns(ctx context.Context, boardIDRaw string) ([]*Column
 	return columns, nil
 }
 
-// CreateColumn adds a column to a board.
 func (s *Service) CreateColumn(ctx context.Context, boardIDRaw, name string, p Placement) (*Column, error) {
 	board, _, err := s.boardWithAccess(ctx, boardIDRaw, permissions.ViewTasks|permissions.ManageTasks)
 	if err != nil {
@@ -492,7 +490,6 @@ func (s *Service) CreateCard(ctx context.Context, in CreateCardInput) (*Card, er
 	return card, nil
 }
 
-// GetCard returns one card.
 func (s *Service) GetCard(ctx context.Context, cardIDRaw string) (*Card, error) {
 	card, _, err := s.cardWithAccess(ctx, cardIDRaw, permissions.ViewTasks)
 	if err != nil {
