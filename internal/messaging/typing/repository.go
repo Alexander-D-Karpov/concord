@@ -13,7 +13,6 @@ type Repository struct {
 	pool *pgxpool.Pool
 }
 
-// NewRepository builds a Repository over the given connection pool.
 func NewRepository(pool *pgxpool.Pool) *Repository {
 	return &Repository{pool: pool}
 }
