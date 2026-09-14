@@ -10,13 +10,11 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// ---------------------------------------------------------------------------
 // Live TUI dashboard (Bubble Tea) for the throughput harness. Aggregate transport
 // stats on the left; the monitored publisher's decoded audio+video on the right.
 //
 // Rendering pulls from the shared *stats counters and the monitor's *mediaTap, so
 // the TUI has no coupling to the bot internals — it just displays snapshots.
-// ---------------------------------------------------------------------------
 
 // tuiConfig carries the run parameters shown in the dashboard header and used to label
 // the media panel (client count, video/fast-join modes, duration, publisher/monitor

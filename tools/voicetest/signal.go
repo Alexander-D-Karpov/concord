@@ -6,14 +6,12 @@ import (
 	"math"
 )
 
-// ---------------------------------------------------------------------------
 // Synthetic but REAL media signals.
 //
 // The publisher bot emits these through the real encrypt→relay path so the
 // monitor can decrypt and render actual moving content — not fake random bytes.
 // Everything is sized to fit one UDP payload (protocol.MaxUDPPayload = 1200) so no
 // fragmentation is needed, and uses no native/cgo codecs.
-// ---------------------------------------------------------------------------
 
 // --- Audio: 16 kHz mono s16le PCM tone ---
 
