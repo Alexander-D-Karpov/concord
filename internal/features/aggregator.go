@@ -33,7 +33,6 @@ type Aggregator struct {
 	emoji    *emoji.Handler
 }
 
-// NewAggregator composes the base Service with the polls and slow-mode services.
 func NewAggregator(base *Service, pollsSvc *polls.Service, slowmodeSvc *slowmode.Service) *Aggregator {
 	return &Aggregator{
 		Service:  base,
@@ -89,7 +88,6 @@ func (a *Aggregator) GetStickerPacks(ctx context.Context, req *featuresv1.GetSti
 	return a.stickers.GetStickerPacks(ctx, req)
 }
 
-// ListStickerPacks browses a guild's packs.
 func (a *Aggregator) ListStickerPacks(ctx context.Context, req *featuresv1.ListStickerPacksRequest) (*featuresv1.ListStickerPacksResponse, error) {
 	if a.stickers == nil {
 		return a.Service.ListStickerPacks(ctx, req)
@@ -97,7 +95,6 @@ func (a *Aggregator) ListStickerPacks(ctx context.Context, req *featuresv1.ListS
 	return a.stickers.ListStickerPacks(ctx, req)
 }
 
-// CreateStickerPack creates a guild or user-owned pack.
 func (a *Aggregator) CreateStickerPack(ctx context.Context, req *featuresv1.CreateStickerPackRequest) (*commonv1.StickerPack, error) {
 	if a.stickers == nil {
 		return a.Service.CreateStickerPack(ctx, req)
@@ -105,7 +102,6 @@ func (a *Aggregator) CreateStickerPack(ctx context.Context, req *featuresv1.Crea
 	return a.stickers.CreateStickerPack(ctx, req)
 }
 
-// DeleteStickerPack removes a pack and everything in it.
 func (a *Aggregator) DeleteStickerPack(ctx context.Context, req *featuresv1.DeleteStickerPackRequest) (*emptypb.Empty, error) {
 	if a.stickers == nil {
 		return a.Service.DeleteStickerPack(ctx, req)
@@ -113,7 +109,6 @@ func (a *Aggregator) DeleteStickerPack(ctx context.Context, req *featuresv1.Dele
 	return a.stickers.DeleteStickerPack(ctx, req)
 }
 
-// UploadSticker adds one sticker to a pack.
 func (a *Aggregator) UploadSticker(ctx context.Context, req *featuresv1.UploadStickerRequest) (*commonv1.Sticker, error) {
 	if a.stickers == nil {
 		return a.Service.UploadSticker(ctx, req)
@@ -121,7 +116,6 @@ func (a *Aggregator) UploadSticker(ctx context.Context, req *featuresv1.UploadSt
 	return a.stickers.UploadSticker(ctx, req)
 }
 
-// DeleteSticker removes one sticker from its pack.
 func (a *Aggregator) DeleteSticker(ctx context.Context, req *featuresv1.DeleteStickerRequest) (*emptypb.Empty, error) {
 	if a.stickers == nil {
 		return a.Service.DeleteSticker(ctx, req)
@@ -129,7 +123,6 @@ func (a *Aggregator) DeleteSticker(ctx context.Context, req *featuresv1.DeleteSt
 	return a.stickers.DeleteSticker(ctx, req)
 }
 
-// AddStickerPackToLibrary adds a pack to the caller's library.
 func (a *Aggregator) AddStickerPackToLibrary(ctx context.Context, req *featuresv1.AddStickerPackToLibraryRequest) (*emptypb.Empty, error) {
 	if a.stickers == nil {
 		return a.Service.AddStickerPackToLibrary(ctx, req)
@@ -137,7 +130,6 @@ func (a *Aggregator) AddStickerPackToLibrary(ctx context.Context, req *featuresv
 	return a.stickers.AddStickerPackToLibrary(ctx, req)
 }
 
-// RemoveStickerPackFromLibrary drops a pack from the caller's library.
 func (a *Aggregator) RemoveStickerPackFromLibrary(ctx context.Context, req *featuresv1.RemoveStickerPackFromLibraryRequest) (*emptypb.Empty, error) {
 	if a.stickers == nil {
 		return a.Service.RemoveStickerPackFromLibrary(ctx, req)
@@ -145,7 +137,6 @@ func (a *Aggregator) RemoveStickerPackFromLibrary(ctx context.Context, req *feat
 	return a.stickers.RemoveStickerPackFromLibrary(ctx, req)
 }
 
-// ListCustomEmojis returns a guild's emoji palette.
 func (a *Aggregator) ListCustomEmojis(ctx context.Context, req *featuresv1.ListCustomEmojisRequest) (*featuresv1.ListCustomEmojisResponse, error) {
 	if a.emoji == nil {
 		return a.Service.ListCustomEmojis(ctx, req)
@@ -153,7 +144,6 @@ func (a *Aggregator) ListCustomEmojis(ctx context.Context, req *featuresv1.ListC
 	return a.emoji.ListCustomEmojis(ctx, req)
 }
 
-// CreateCustomEmoji uploads a new guild emoji.
 func (a *Aggregator) CreateCustomEmoji(ctx context.Context, req *featuresv1.CreateCustomEmojiRequest) (*commonv1.CustomEmoji, error) {
 	if a.emoji == nil {
 		return a.Service.CreateCustomEmoji(ctx, req)
@@ -161,7 +151,6 @@ func (a *Aggregator) CreateCustomEmoji(ctx context.Context, req *featuresv1.Crea
 	return a.emoji.CreateCustomEmoji(ctx, req)
 }
 
-// DeleteCustomEmoji removes a guild emoji.
 func (a *Aggregator) DeleteCustomEmoji(ctx context.Context, req *featuresv1.DeleteCustomEmojiRequest) (*emptypb.Empty, error) {
 	if a.emoji == nil {
 		return a.Service.DeleteCustomEmoji(ctx, req)

@@ -35,7 +35,6 @@ func newSchedulerTestService(t *testing.T) (*Service, *pgxpool.Pool) {
 	return svc, pool
 }
 
-// scheduledStatus reads a scheduled message's status and last error.
 func scheduledStatus(t *testing.T, pool *pgxpool.Pool, id int64) (status string, lastErr *string) {
 	t.Helper()
 	if err := pool.QueryRow(context.Background(),
@@ -45,7 +44,6 @@ func scheduledStatus(t *testing.T, pool *pgxpool.Pool, id int64) (status string,
 	return status, lastErr
 }
 
-// countMessages returns how many messages exist in a channel.
 func countMessages(t *testing.T, pool *pgxpool.Pool, roomID uuid.UUID) int {
 	t.Helper()
 	var n int
