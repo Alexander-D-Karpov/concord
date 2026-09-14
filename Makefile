@@ -1,4 +1,4 @@
-.PHONY: proto build voicetest clean clean-proto-deps test test-unit test-integration test-coverage test-cleanup \
+.PHONY: proto build voicetest run-voicetest clean clean-proto-deps test test-unit test-integration test-coverage test-cleanup \
         run-api run-voice lint deps install-tools all \
         up down restart rebuild ps logs logs-api logs-voice logs-db logs-redis \
         update pull images
@@ -32,6 +32,13 @@ build: voicetest
 voicetest:
 	@echo "Building voicetest (separate module)..."
 	@cd tools/voicetest && go build -o voicetest .
+
+# Run the harness against a local API. Override flags with ARGS, e.g.
+#   make run-voicetest ARGS="-clients=10 -duration=60s -video"
+# Defaults to the real membership path; add -fast-join=true only against an API
+# started with -debug=true.
+run-voicetest:
+	@go run ./tools/voicetest -fast-join=false $(ARGS)
 
 clean:
 	@rm -rf bin/ api/gen/
