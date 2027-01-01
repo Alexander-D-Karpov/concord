@@ -1,0 +1,8 @@
+.git
+**/.env
+**/.env.*
+**/*.env
+**/*.pem
+**/*.key
+bin/
+uploads/
