@@ -105,6 +105,9 @@ func TestPocketLogin(t *testing.T) {
 			if w.Code != 200 {
 				t.Fatalf("choice %d", w.Code)
 			}
+			if w.Header().Get("Referrer-Policy") != "strict-origin" {
+				t.Fatal("form must submit with the Concord origin")
+			}
 			ck := w.Result().Cookies()[1]
 			var x pocketChoice
 			if err := cache.Get(ctx, "pocket:choice:"+ck.Value, &x); err != nil {

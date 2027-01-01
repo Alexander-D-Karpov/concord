@@ -147,6 +147,8 @@ func (s *Service) showPocketChoice(w http.ResponseWriter, r *http.Request, x poc
 		return
 	}
 	setPocketCookie(w, id, 300)
+	// Keep Origin on the same-site POST without sending the callback query as Referer.
+	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = choosePocket.Execute(w, map[string]string{"Form": x.Form, "Email": x.Profile.Email, "Error": msg})
 }
