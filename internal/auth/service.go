@@ -150,6 +150,14 @@ func (s *Service) Register(ctx context.Context, handle, password, displayName st
 // unknown handle, an OAuth-only account with no password, and a wrong password, so
 // callers cannot distinguish which check failed.
 func (s *Service) LoginPassword(ctx context.Context, handle, password string) (*Tokens, error) {
+	user, err := s.checkPassword(ctx, handle, password)
+	if err != nil {
+		return nil, err
+	}
+	return s.issueTokens(ctx, user)
+}
+
+func (s *Service) checkPassword(ctx context.Context, handle, password string) (*users.User, error) {
 	// Reject early when the identifier is locked out. The counter is keyed on the
 	// submitted handle regardless of whether the account exists, so brute-forcing a
 	// single handle is throttled without revealing whether it exists.
@@ -179,7 +187,7 @@ func (s *Service) LoginPassword(ctx context.Context, handle, password string) (*
 		_ = s.lockout.ClearAttempts(ctx, handle)
 	}
 
-	return s.issueTokens(ctx, user)
+	return user, nil
 }
 
 // recordLoginFailure counts a failed login attempt for handle when lockout is
@@ -297,7 +305,17 @@ func (s *Service) BeginOAuth(ctx context.Context, provider, redirectURI string) 
 	}
 	verifier := oauth.GenerateVerifier()
 
-	authURL, err := s.oauth.BuildAuthURL(provider, redirectURI, state, verifier)
+	callback := redirectURI
+	if provider == "pocket" {
+		if !pocketLoopback(redirectURI) {
+			return "", "", apperr.BadRequest("Pocket ID needs a local Concord Client callback")
+		}
+		callback = s.oauth.DefaultRedirect(provider)
+		if !pocketCallback(callback) {
+			return "", "", apperr.BadRequest("Pocket ID callback not configured")
+		}
+	}
+	authURL, err := s.oauth.BuildAuthURL(provider, callback, state, verifier)
 	if err != nil {
 		return "", "", apperr.BadRequest(err.Error())
 	}
@@ -305,6 +323,9 @@ func (s *Service) BeginOAuth(ctx context.Context, provider, redirectURI string) 
 	fs := oauthFlowState{Provider: provider, RedirectURI: redirectURI, Verifier: verifier}
 	if err := s.cache.Set(ctx, oauthStateKey(state), fs, oauthStateTTL); err != nil {
 		return "", "", apperr.Internal("failed to persist oauth state", err)
+	}
+	if provider == "pocket" {
+		authURL = strings.TrimSuffix(callback, "/callback") + "/start?state=" + state
 	}
 	return authURL, state, nil
 }
@@ -326,11 +347,9 @@ func (s *Service) CompleteOAuth(ctx context.Context, provider, code, state, redi
 	}
 
 	var fs oauthFlowState
-	if err := s.cache.Get(ctx, oauthStateKey(state), &fs); err != nil {
+	if err := s.cache.Take(ctx, oauthStateKey(state), &fs); err != nil {
 		return nil, apperr.Unauthorized("invalid or expired oauth state")
 	}
-	// Consume the state regardless of the outcome so it cannot be replayed.
-	_ = s.cache.Delete(ctx, oauthStateKey(state))
 
 	if fs.Provider != provider {
 		return nil, apperr.Unauthorized("oauth state provider mismatch")
@@ -339,6 +358,9 @@ func (s *Service) CompleteOAuth(ctx context.Context, provider, code, state, redi
 		return nil, apperr.Unauthorized("oauth state redirect mismatch")
 	}
 
+	if provider == "pocket" {
+		return s.completePocket(ctx, fs, state, code)
+	}
 	userInfo, err := s.oauth.Exchange(ctx, provider, code, fs.RedirectURI, fs.Verifier)
 	if err != nil {
 		return nil, apperr.Unauthorized("oauth exchange failed")

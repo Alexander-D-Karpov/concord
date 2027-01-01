@@ -46,6 +46,15 @@ type Credentials struct {
 // presence alone.
 var Registry = []ProviderDef{
 	{
+		Name: "pocket", EnvPrefix: "OAUTH_POCKET", DisplayName: "Pocket ID", Icon: "pocket",
+		Issuer:      "https://auth.akarpov.ru",
+		AuthURL:     "https://auth.akarpov.ru/authorize",
+		TokenURL:    "https://auth.akarpov.ru/api/oidc/token",
+		UserInfoURL: "https://auth.akarpov.ru/api/oidc/userinfo",
+		Scopes:      []string{"openid", "profile", "email"},
+		Fields:      FieldMap{ID: "sub", Email: "email", Name: "name"},
+	},
+	{
 		Name:        "google",
 		EnvPrefix:   "OAUTH_GOOGLE",
 		DisplayName: "Google",

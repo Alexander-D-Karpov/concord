@@ -71,6 +71,18 @@ func (c *Cache) Get(ctx context.Context, key string, dest interface{}) error {
 	return json.Unmarshal(data, dest)
 }
 
+// Take reads and deletes a single-use value in one Redis operation.
+func (c *Cache) Take(ctx context.Context, key string, dest any) error {
+	data, err := c.client.GetDel(ctx, key).Bytes()
+	if err == redis.Nil {
+		return ErrCacheMiss
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dest)
+}
+
 // Delete removes the given keys; absent keys are ignored (not an error).
 func (c *Cache) Delete(ctx context.Context, keys ...string) error {
 	return c.client.Del(ctx, keys...).Err()

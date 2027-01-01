@@ -303,6 +303,12 @@ func parseUserInfo(def ProviderDef, data []byte) (*UserInfo, error) {
 		return nil, err
 	}
 
+	if def.Name == "pocket" {
+		sub, ok := raw["sub"].(string)
+		if !ok || sub == "" || raw["email_verified"] != true {
+			return nil, fmt.Errorf("unverified Pocket ID profile")
+		}
+	}
 	info := &UserInfo{
 		ID:      coerceString(raw[def.Fields.ID]),
 		Email:   coerceString(raw[def.Fields.Email]),

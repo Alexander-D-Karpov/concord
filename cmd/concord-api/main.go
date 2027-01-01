@@ -487,6 +487,7 @@ func run() error {
 	}
 
 	httpMux := http.NewServeMux()
+	authService.RegisterPocket(httpMux)
 	httpMux.Handle("/files/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(r.URL.Path) > 7 && r.URL.Path[7:14] == "avatars" {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")

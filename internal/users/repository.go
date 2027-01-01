@@ -188,6 +188,10 @@ func (r *Repository) GetByHandle(ctx context.Context, handle string) (*User, err
 // GetByOAuth returns the non-deleted user matching the OAuth provider/subject
 // pair, caching the result by ID. Returns NotFound if absent.
 func (r *Repository) GetByOAuth(ctx context.Context, provider, subject string) (*User, error) {
+	if provider == "pocket" {
+		query := fmt.Sprintf(`SELECT %s FROM users WHERE pocket_subject=$1 AND deleted_at IS NULL`, userFullColumns)
+		return scanFullUser(r.pool.QueryRow(ctx, query, subject))
+	}
 	query := fmt.Sprintf(`SELECT %s FROM users WHERE oauth_provider = $1 AND oauth_subject = $2 AND deleted_at IS NULL`, userFullColumns)
 	user, err := scanFullUser(r.pool.QueryRow(ctx, query, provider, subject))
 	if err != nil {
@@ -574,4 +578,28 @@ func (r *Repository) GetStatusPreference(ctx context.Context, userID uuid.UUID) 
 	default:
 		return StatusOnline, nil
 	}
+}
+
+// LinkPocket only attaches to a live, unlinked profile. The database also
+// prevents concurrent links of a single Pocket ID to different profiles.
+func (r *Repository) LinkPocket(ctx context.Context, id uuid.UUID, subject string) error {
+	if subject == "" {
+		return fmt.Errorf("empty Pocket ID")
+	}
+	tag, err := r.pool.Exec(ctx, `UPDATE users SET pocket_subject=$2 WHERE id=$1 AND deleted_at IS NULL AND (pocket_subject IS NULL OR pocket_subject=$2)`, id, subject)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("profile unavailable or already linked")
+	}
+	return nil
+}
+
+// CreatePocket persists the account and identity atomically.
+func (r *Repository) CreatePocket(ctx context.Context, u *User, subject string) error {
+	if subject == "" {
+		return fmt.Errorf("empty Pocket ID")
+	}
+	return r.pool.QueryRow(ctx, `INSERT INTO users (id,handle,display_name,pocket_subject,avatar_url,avatar_thumbnail_url,bio) VALUES ($1,$2,$3,$4,'','','') RETURNING created_at`, u.ID, u.Handle, u.DisplayName, subject).Scan(&u.CreatedAt)
 }
